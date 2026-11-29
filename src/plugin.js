@@ -12,7 +12,7 @@ const { underDirectory } = require('./directories');
 const { createConfirmationModal, confirmationKeys, confirmationCount } = require('./confirmations');
 const ConfirmationModal = createConfirmationModal({ Modal, Notice, Setting });
 
-const defaults = { url: '', username: '', secret: '', device: Platform.isMobile ? (Platform.isIosApp ? 'iPhone' : 'Android') : require('node:os').hostname().split('.')[0], auto: false, retainedEmptyDirectories: [] };
+const defaults = { url: '', username: '', secret: '', device: Platform.isMobile ? (Platform.isIosApp ? 'iPhone' : 'Android') : require('node:os').hostname().split('.')[0], auto: false, mobileDebounceSeconds: 3, autoCleanEmptyDirectories: true, retainedEmptyDirectories: [] };
 const activeVaults = Symbol.for('obsidian-webdav-versions.active');
 
 class ResolveModal extends Modal {
@@ -43,6 +43,11 @@ class SyncSettings extends PluginSettingTab {
       .addButton(b => b.setButtonText('重置').onClick(async () => {
         if (await p.saveRetainedDirectories([], true)) this.display();
       }));
+    if (p.result?.emptyDirectories?.length) {
+      new Setting(el).setName(`发现 ${p.result.emptyDirectories.length} 个可清理的空文件夹`)
+        .setDesc('打开确认窗口逐项清理或保留。')
+        .addButton(b => b.setButtonText('查看并清理').onClick(() => p.openConfirmations()));
+    }
     if (Platform.isMobile) el.createEl('p', { text: '手机测试版：单个文件最多 128 MiB；首次接入先使用独立测试库，保持应用在前台。' });
     new Setting(el).setName('WebDAV 文件夹地址').setDesc('填写各设备共用的专用文件夹的完整 HTTPS 地址。请先在飞牛中建好该文件夹。')
       .addText(t => t.setPlaceholder('https://nas.example/笔记同步/').setValue(draft.url).onChange(v => { draft.url = v.trim(); }));
@@ -51,8 +56,14 @@ class SyncSettings extends PluginSettingTab {
       .addComponent(container => new SecretComponent(this.app, container).setValue(draft.secret).onChange(v => { draft.secret = v; }));
     new Setting(el).setName('设备名称').setDesc('用于辨认冲突副本，例如 iPhone、MacBook 或 Mac mini。')
       .addText(t => t.setValue(draft.device).onChange(v => { draft.device = v.trim(); }));
-    new Setting(el).setName('自动同步').setDesc('首次与回到前台时全量同步；文件变更后手机等待 15 秒、桌面等待 5 秒。空闲轮询从 60 秒逐步延长至 300 秒，每 10 分钟全量检查。首次配置先手动同步，手机请等到已同步再离开。')
+    new Setting(el).setName('自动同步').setDesc(`首次与长时离开后回到前台时全量同步；文件变更后手机等待 ${draft.mobileDebounceSeconds ?? 3} 秒、桌面等待 5 秒。空闲轮询从 60 秒逐步延长至 300 秒，每 10 分钟全量检查。首次配置先手动同步，手机请等到已同步再离开。`)
       .addToggle(t => t.setValue(draft.auto).onChange(v => { draft.auto = v; }));
+    if (Platform.isMobile) {
+      new Setting(el).setName('手机端编辑后同步等待（秒）').setDesc('范围 2–30 秒，默认 3 秒。改短可让编辑完更快同步，降低切后台中断概率。')
+        .addText(t => t.setPlaceholder('3').setValue(String(draft.mobileDebounceSeconds ?? 3)).onChange(v => { draft.mobileDebounceSeconds = v.trim(); }));
+      new Setting(el).setName('自动清理同步移除后变空的文件夹').setDesc('当其他设备删除或移走文件导致手机文件夹变空时，先检查系统/Obsidian 回收站设置，通过可恢复回收站安全移除。')
+        .addToggle(t => t.setValue(draft.autoCleanEmptyDirectories !== false).onChange(v => { draft.autoCleanEmptyDirectories = v; }));
+    }
     new Setting(el).addButton(b => b.setButtonText('测试连接').onClick(async () => {
       try { await p.remoteFor(draft).probe(); new Notice('已确认可读取 WebDAV 文件夹'); }
       catch (err) { new Notice('连接测试失败：' + err.message, 10000); }
@@ -67,13 +78,19 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
   async onload() {
     if (!this.app.secretStorage || !SecretComponent) throw new Error('请更新到 Obsidian 1.11.4 或更高版本。');
     this.settings = Object.assign({}, defaults, await this.loadData());
+    this.settings.mobileDebounceSeconds = this.validMobileDebounceSeconds(this.settings.mobileDebounceSeconds);
+    this.settings.autoCleanEmptyDirectories = this.settings.autoCleanEmptyDirectories !== false;
     this.settings.retainedEmptyDirectories = this.validRetainedDirectories(this.settings.retainedEmptyDirectories);
     this.directoryTokens = new Set();
+    this.suppressedDirectoryDeletes = new Set();
     this.stopped = false;
     this.ready = false;
+    this.drainingUntil = 0;
+    this.pausedMidSync = false;
     this.confirmationModal = null;
     this.lastPromptKeys = new Set();
     this.scheduler = new SyncScheduler({ mobile: Platform.isMobile,
+      debounceMs: Platform.isMobile ? this.mobileDebounceMs() : 5_000,
       setTimeout: (fn, ms) => window.setTimeout(fn, ms), clearTimeout: timer => window.clearTimeout(timer),
       run: () => this.autoSync(), enabled: () => this.ready && this.settings.auto && !this.stopped, active: () => this.isActive() });
     this.status = this.addStatusBarItem();
@@ -95,6 +112,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     for (const event of ['create', 'modify', 'rename', 'delete']) {
       this.registerEvent(this.app.vault.on(event, (file, previous) => {
         this.noteDirectoryEvent(file.path, event === 'rename' ? previous : null);
+        if (event === 'delete' && Array.isArray(file.children) && this.suppressedDirectoryDeletes.has(file.path)) return;
         const paths = [file.path, ...(event === 'rename' && previous ? [previous] : [])].filter(path => this.visible(path));
         // A folder rename may have no per-file events; rescan its descendants.
         if (paths.length) this.scheduler.change(Array.isArray(file.children) ? [] : paths, { full: Array.isArray(file.children) });
@@ -102,10 +120,26 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     }
     this.registerDomEvent(window, 'online', () => { this.scheduler.resetPoll(); this.schedule(1000); });
     this.registerDomEvent(document, 'visibilitychange', () => {
-      if (document.visibilityState !== 'hidden' && this.isActive()) this.scheduler.foreground();
-      else if (Platform.isMobile) this.scheduler.pause();
+      if (document.visibilityState !== 'hidden' && this.isActive()) {
+        this.drainingUntil = 0;
+        const resumeFast = this.pausedMidSync;
+        this.pausedMidSync = false;
+        this.scheduler.foreground();
+        if (resumeFast) this.scheduler.schedule(300);
+      } else if (Platform.isMobile) {
+        this.drainingUntil = this.busy ? Date.now() + 4_000 : 0;
+        this.scheduler.background();
+      }
     });
     this.app.workspace.onLayoutReady(() => { this.ready = true; this.scheduler.resetPoll(); this.schedule(1200); });
+  }
+  validMobileDebounceSeconds(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 3;
+    return Math.min(30, Math.max(2, Math.round(n)));
+  }
+  mobileDebounceMs() {
+    return this.validMobileDebounceSeconds(this.settings.mobileDebounceSeconds) * 1000;
   }
   visible(name) {
     const parts = name.split('/');
@@ -121,16 +155,20 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     if (s.device.length > 64 || /[\u0000-\u001f]/.test(s.device)) throw new Error('请使用简短的设备名称。');
     const password = this.app.secretStorage.getSecret(s.secret);
     if (!password) throw new Error('本机尚未配置所选 WebDAV 密码。');
-    return new DavRemote({ url: s.url, username: s.username, password, ...(Platform.isMobile ? { request: mobileRequest(requestUrl, () => this.isActive()) } : {}) });
+    return new DavRemote({ url: s.url, username: s.username, password, ...(Platform.isMobile ? { request: mobileRequest(requestUrl, () => this.engineActive()) } : {}) });
   }
   async configure(draft) {
     if (this.busy || this.configuring) throw new Error('请等当前操作完成再保存设置。');
     this.configuring = true;
     try {
       this.remoteFor(draft);
-      const settings = { ...draft, retainedEmptyDirectories: this.settings.retainedEmptyDirectories };
+      const settings = { ...draft,
+        mobileDebounceSeconds: this.validMobileDebounceSeconds(draft.mobileDebounceSeconds),
+        autoCleanEmptyDirectories: draft.autoCleanEmptyDirectories !== false,
+        retainedEmptyDirectories: this.settings.retainedEmptyDirectories };
       await this.saveData(settings);
       this.settings = settings;
+      this.scheduler.debounceMs = Platform.isMobile ? this.mobileDebounceMs() : 5_000;
       this.engine = null;
       this.result = null;
       this.confirmationModal?.close();
@@ -147,7 +185,10 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
       const view = leaf.view;
       if (view.file?.path === name && view.getMode?.() === 'source' && view.editor) {
-        if (!bytes || view.editor.getValue() !== text(bytes).replace(/\r\n/g, '\n')) return false;
+        if (!bytes) return false;
+        try {
+          if (view.editor.getValue() !== text(bytes).replace(/\r\n/g, '\n')) return false;
+        } catch { return false; }
       }
     }
     return true;
@@ -159,7 +200,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     const guard = (p, b) => this.editorMatches(p, b);
     let local, state;
     if (Platform.isMobile) {
-      local = new MobileVault(this.app.vault.adapter, this.app.vault.configDir, guard, () => this.isActive());
+      local = new MobileVault(this.app.vault.adapter, this.app.vault.configDir, guard, () => this.engineActive());
       state = new MobileState(this.app.vault.adapter, local.privateDir, s.url, s.username);
     } else {
       const { DiskVault, DiskState } = require('./local');
@@ -173,6 +214,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
   schedule(delay) { this.scheduler.schedule(delay); }
   autoSync() { if (this.ready && this.settings.auto && this.isActive() && !this.busy) return this.run('sync', false); }
   isActive() { return !this.stopped && (!Platform.isMobile || document.visibilityState !== 'hidden'); }
+  engineActive() { return this.isActive() || (!this.stopped && Platform.isMobile && this.busy && Date.now() < this.drainingUntil); }
   openConfirmations() {
     if (this.confirmationModal) return;
     this.lastPromptKeys = confirmationKeys(this.result);
@@ -240,7 +282,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     return !!token && !token.changed && this.isActive() && document.visibilityState !== 'hidden' &&
       Array.isArray(token.file?.children) && token.file.path === token.path &&
       this.app.vault.getAbstractFileByPath(token.path) === token.file &&
-      !this.app.workspace.getLeavesOfType('markdown').some(leaf => leaf.view.file && underDirectory(leaf.view.file.path, token.path));
+      !this.app.workspace.getLeavesOfType('markdown').some(leaf => leaf.view?.file && underDirectory(leaf.view.file.path, token.path));
   }
   async trashEmptyDirectory(path, token, inspect) {
     if (!this.directoryTrashCurrent(token)) return false;
@@ -252,6 +294,18 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     // 1.15.1 returns false when OS trash refuses; older public versions resolve
     // void on success. A refusal must not be reported as a cleaned directory.
     return await this.app.fileManager.trashFile(token.file) !== false;
+  }
+  async autoTrashEmptyDirectory(path, inspect) {
+    try { assertRecoverableTrash(this.app); }
+    catch { return false; }
+    const token = this.beginDirectoryTrash(path);
+    this.suppressedDirectoryDeletes.add(path);
+    try { return await this.trashEmptyDirectory(path, token, inspect); }
+    catch { return false; }
+    finally {
+      this.suppressedDirectoryDeletes.delete(path);
+      this.directoryTokens.delete(token);
+    }
   }
   async saveRetainedDirectories(paths, reset = false) {
     if (this.busy || this.configuring) { new Notice('请等当前操作完成再保留或重置。'); return false; }
@@ -327,8 +381,29 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     lock.add(key);
     this.busy = true;
     const ticket = this.scheduler.begin({ manual: notify, deep: mode === 'deep', resolve: mode === 'resolve' });
+    const liveMobileNotice = Platform.isMobile && typeof Notice.prototype?.setMessage === 'function' && typeof Notice.prototype?.hide === 'function';
+    let progressNotice = null;
+    let wakeLock = null;
+    const updateProgress = info => {
+      if (this.stopped || !info) return;
+      let textLabel = '同步中';
+      if (info.phase === 'list') textLabel = '正在检查远端清单…';
+      else if (info.phase === 'scan') textLabel = '正在扫描本地笔记…';
+      else if (info.phase === 'upload' && info.total > 0) textLabel = `正在上传 ${info.done}/${info.total}…`;
+      else if (info.phase === 'download' && info.total > 0) textLabel = `正在下载 ${info.done}/${info.total}…`;
+      else if (info.phase === 'cleanup') textLabel = '正在清理空文件夹…';
+      if (this.isActive()) this.showStatus(textLabel);
+      if (liveMobileNotice && (notify || (info.total > 0 && (info.phase === 'upload' || info.phase === 'download')))) {
+        if (!progressNotice) progressNotice = new Notice('WebDAV：' + textLabel, 0);
+        else progressNotice.setMessage('WebDAV：' + textLabel);
+      }
+    };
     try {
       this.showStatus('同步中');
+      if (liveMobileNotice && notify) progressNotice = new Notice('WebDAV：正在同步…', 0);
+      if (Platform.isMobile && typeof navigator !== 'undefined' && typeof navigator?.wakeLock?.request === 'function') {
+        wakeLock = await navigator.wakeLock.request('screen').catch(() => null);
+      }
       if (this.app.plugins?.enabledPlugins?.has('obsidian-sync-webdav')) throw new Error('请先停用旧版 WebDAV Sync，再运行版本同步。');
       const engine = this.getEngine();
       if (mode === 'resolve' && !this.editorMatches(file, await engine.local.read(file))) {
@@ -337,26 +412,55 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
       const r = mode === 'decide' ? await engine.confirm(file, {
         canTrash: (physical, hash) => this.canTrash(physical, hash),
         trash: (physical, hash) => this.trashConfirmed(physical, hash),
-      }) : mode === 'resolve' ? await engine.resolve(file) : await engine.sync({ full: ticket.full, dirty: ticket.dirty, deep: ticket.deep });
+      }) : mode === 'resolve' ? await engine.resolve(file) : await engine.sync({
+        full: ticket.full,
+        dirty: ticket.dirty,
+        deep: ticket.deep,
+        autoTrashDirectory: Platform.isMobile && this.settings.autoCleanEmptyDirectories
+          ? (dir, inspect) => this.autoTrashEmptyDirectory(dir, inspect)
+          : undefined,
+        onProgress: updateProgress,
+      });
       this.scheduler.complete(ticket, r);
+      this.pausedMidSync = false;
       if (r.stats) r.stats.pollIntervalMs = this.scheduler.pollIntervalMs;
       this.result = r;
       this.lastError = '';
       const waiting = confirmationCount(r);
       const message = waiting ? `有 ${waiting} 个文件等待确认` : r.deferred ? '有更改待下轮同步' : r.conflicts ? '有 ' + r.conflicts + ' 组冲突' : '已同步';
       if (!this.stopped) this.showStatus(message);
-      if (notify && !this.stopped) new Notice(message);
+      if (notify && !this.stopped) {
+        const toast = waiting === 0 && !r.deferred && !r.conflicts && r.emptyDirectories?.length
+          ? `${message}（另有 ${r.emptyDirectories.length} 个空文件夹可清理）`
+          : message;
+        new Notice(toast);
+      } else if (liveMobileNotice && !this.stopped && (r.uploaded + r.downloaded + r.deleted + (r.cleanedDirectories || 0) > 0)) {
+        new Notice(`WebDAV：已同步（↑${r.uploaded} ↓${r.downloaded} 删${r.deleted}）`, 2500);
+      }
       if (mode === 'decide' && !this.stopped) new Notice(`${r.trashedFiles ? `已将 ${r.trashedFiles} 个文件移入回收站；` : ''}已处理 ${r.appliedDecisions || 0} 个，跳过 ${(r.skippedDecisions || []).length} 个。跳过的条目可能已有内容、编辑器或同步状态变化。`, 10000);
       if (!this.stopped) this.updateConfirmations();
       return r;
     } catch (err) {
+      const message = String(err?.message || err);
+      const backgroundPaused = Platform.isMobile && !this.isActive() && /应用已暂停|返回 Obsidian 前台|同步已暂停/.test(message);
+      if (backgroundPaused) {
+        this.scheduler.suspend();
+        this.pausedMidSync = true;
+        if (!this.stopped) this.showStatus('待回到前台继续');
+        return;
+      }
       this.scheduler.fail(ticket);
       if (this.stopped) return;
-      const message = String(err.message || err);
       if (notify || this.lastError !== message) new Notice('WebDAV：' + message, 10000);
       this.lastError = message;
       this.showStatus('同步暂停');
-    } finally { this.busy = false; lock.delete(key); }
+    } finally {
+      progressNotice?.hide?.();
+      wakeLock?.release?.().catch?.(() => {});
+      this.drainingUntil = 0;
+      this.busy = false;
+      lock.delete(key);
+    }
   }
   onunload() {
     this.stopped = true;

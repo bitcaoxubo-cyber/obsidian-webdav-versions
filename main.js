@@ -221,7 +221,8 @@ const DAV = 'DAV:';
 const XML_LIMIT = 32 * 1024 * 1024;
 const REV_LIMIT = 1024 * 1024;
 const BLOB_LIMIT = 512 * 1024 * 1024;
-const PROPFIND = bytes('<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>');
+const PROPFIND = bytes('<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getetag/><getlastmodified/></prop></propfind>');
+const OPTIONAL_PROPS = new Set(['getcontentlength', 'getetag', 'getlastmodified']);
 const utf8 = data => new TextDecoder('utf-8', { fatal: true }).decode(data);
 const xmlError = () => new Error('WebDAV 返回了无效或不完整的目录清单；已停止同步。');
 const integrity = () => new Error('WebDAV 对象内容与版本标识不符；已停止同步。');
@@ -250,8 +251,10 @@ function one(node, local) {
   if (items.length !== 1) throw xmlError();
   return items[0];
 }
-function checkStatus(node) {
-  if (!/^HTTP\/\d+(?:\.\d+)?\s+200(?:\s|$)/i.test(node.text.trim()) || node.children.length) throw xmlError();
+function parseStatus(node) {
+  const match = /^HTTP\/\d+(?:\.\d+)?\s+(\d{3})(?:\s|$)/i.exec(node.text.trim());
+  if (!match || node.children.length) throw xmlError();
+  return Number(match[1]);
 }
 function entry(node, base, target) {
   const hrefNode = one(node, 'href');
@@ -267,15 +270,41 @@ function entry(node, base, target) {
   const stats = children(node, 'propstat');
   if (!stats.length || children(node, 'error').length) throw xmlError();
   const types = [];
+  let size = null, etag = null, lastModified = null;
   for (const stat of stats) {
-    checkStatus(one(stat, 'status'));
+    const code = parseStatus(one(stat, 'status'));
     if (children(stat, 'error').length) throw xmlError();
-    types.push(...children(one(stat, 'prop'), 'resourcetype'));
+    const prop = one(stat, 'prop');
+    if (code === 200) {
+      types.push(...children(prop, 'resourcetype'));
+      const lengths = children(prop, 'getcontentlength');
+      if (lengths.length > 1) throw xmlError();
+      if (lengths.length === 1 && !lengths[0].children.length) {
+        const raw = lengths[0].text.trim();
+        if (/^\d+$/.test(raw) && Number.isSafeInteger(Number(raw))) size = Number(raw);
+      }
+      const etags = children(prop, 'getetag');
+      if (etags.length === 1 && !etags[0].children.length) {
+        const raw = etags[0].text.trim();
+        if (raw) etag = raw;
+      }
+      const modified = children(prop, 'getlastmodified');
+      if (modified.length === 1 && !modified[0].children.length) {
+        const raw = modified[0].text.trim();
+        if (raw) lastModified = raw;
+      }
+    } else if (code === 404) {
+      if (!prop.children.length || prop.children.some(child => child.uri !== DAV || !OPTIONAL_PROPS.has(child.local))) {
+        throw xmlError();
+      }
+    } else {
+      throw xmlError();
+    }
   }
   if (types.length !== 1) throw xmlError();
   const collection = children(types[0], 'collection').length > 0;
   if (self && !collection) throw xmlError();
-  return { name: self ? '' : path.slice(base.length + 1), collection };
+  return { name: self ? '' : path.slice(base.length + 1), collection, size, etag, lastModified };
 }
 
 // Retain one parsed response at a time. No regex parsing, external entities,
@@ -286,6 +315,8 @@ function readListing(bytes, target, depth) {
     const stack = [];
     const base = decodedPath(target);
     const found = new Map();
+    const meta = new Map();
+    let selfMeta = null;
     let seenRoot = false;
     parser.onerror = () => { throw xmlError(); };
     parser.ondoctype = parser.onsgmldeclaration = () => { throw xmlError(); };
@@ -309,6 +340,9 @@ function readListing(bytes, target, depth) {
         const value = entry(node, base, target);
         if (found.has(value.name) || (depth === 0 && value.name !== '')) throw xmlError();
         found.set(value.name, value.collection);
+        const info = { collection: value.collection, size: value.size, etag: value.etag, lastModified: value.lastModified };
+        if (value.name === '') selfMeta = info;
+        else meta.set(value.name, info);
       } else if (!named(node, 'responsedescription') || node.text.trim()) {
         // Includes server-reported limits, errors, and partially namespaced
         // "response" records that would otherwise look like missing files.
@@ -318,6 +352,8 @@ function readListing(bytes, target, depth) {
     parser.write(utf8(bytes)).close();
     if (!seenRoot || stack.length || !found.has('')) throw xmlError();
     found.delete('');
+    found.meta = meta;
+    found.selfMeta = selfMeta;
     return found;
   } catch {
     throw xmlError();
@@ -358,6 +394,60 @@ class DavRemote {
     this.uncertainPuts = new Set();
     this.created = false;
     this.blobPreflights = new Map();
+    this.objectSizes = new Map();
+    this.revisionCacheStore = null;
+    this.cachedRevisions = new Map();
+    this.revisionCacheLoaded = false;
+    this.revisionCacheDirty = false;
+  }
+
+  attachRevisionCache(store) {
+    this.revisionCacheStore = store;
+  }
+
+  async _ensureRevisionCache() {
+    if (!this.revisionCacheStore || this.revisionCacheLoaded) return;
+    this.revisionCacheLoaded = true;
+    try {
+      const rows = await this.revisionCacheStore.loadRevisionCache();
+      if (!Array.isArray(rows)) return;
+      for (const rev of rows) {
+        try {
+          const valid = validateRevision(rev);
+          if (!this.cachedRevisions.has(valid.id)) this.cachedRevisions.set(valid.id, valid);
+        } catch {}
+      }
+    } catch {}
+  }
+
+  async _resolveMissingRevisions(ids, fetchFn) {
+    const missing = ids.filter(id => !this.revisions.has(id));
+    const toFetch = [];
+    for (const id of missing) {
+      const cached = this.cachedRevisions.get(id);
+      if (cached) this.revisions.set(id, cached);
+      else toFetch.push(id);
+    }
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, toFetch.length) }, async () => {
+      while (next < toFetch.length) {
+        const id = toFetch[next++];
+        const rev = await fetchFn(id);
+        this.revisions.set(id, rev);
+        if (this.revisionCacheStore) {
+          this.cachedRevisions.set(id, rev);
+          this.revisionCacheDirty = true;
+        }
+      }
+    }));
+  }
+
+  async flushRevisionCache() {
+    if (!this.revisionCacheStore || !this.revisionCacheDirty) return;
+    try {
+      await this.revisionCacheStore.saveRevisionCache([...this.cachedRevisions.values()]);
+      this.revisionCacheDirty = false;
+    } catch {}
   }
 
   async hashOf(value) {
@@ -427,11 +517,12 @@ class DavRemote {
     if (r.status !== 200) throw httpError('GET', r.status);
     return r.body;
   }
-  rememberObjects(urls) {
+  rememberObjects(urls, sizes = null) {
     this.objectInventory = new Set(urls);
     // Reuse covers preupload and serial publication in this listing epoch only.
     // Existing objects in a fresh listing must take the usual GET verification.
     this.confirmedPuts.clear();
+    this.objectSizes = sizes ? new Map(sizes) : new Map();
   }
   addressedObject(url) {
     const match = /\/([a-f0-9]{64})\.(blob|json)$/.exec(url.pathname);
@@ -466,6 +557,18 @@ class DavRemote {
   clearBlobPreflights() { this.blobPreflights.clear(); }
   async getBlobSize(id) {
     const url = this.objectURL(id, '.blob');
+    if (this.objectSizes.has(url.href)) {
+      const size = this.objectSizes.get(url.href);
+      const limit = Math.min(BLOB_LIMIT, this.request.blobLimit ?? BLOB_LIMIT);
+      if (size > limit) {
+        this.clearBlobPreflights();
+        throw new Error(this.request.requiresBlobHead ? '手机单个文件或响应超过 128 MiB；已暂停同步。' : '单个附件超过 WebDAV 的 512 MiB 限制。');
+      }
+      const reservations = this.blobPreflights.get(id) || [];
+      reservations.push({ url: url.href, status: 200, headers: { 'content-length': String(size) }, size });
+      this.blobPreflights.set(id, reservations);
+      return size;
+    }
     try {
       const head = await this.call('HEAD', url, {}, undefined, REV_LIMIT);
       const headers = Object.fromEntries(Object.entries(head.headers || {}).map(([k,v]) => [k.toLowerCase(),v]));
@@ -502,7 +605,7 @@ class DavRemote {
       if (await this.hashOf(bytes) !== id) throw integrity();
       this.verifiedBlobs.add(id);
       return bytes;
-    } catch (error) { this.clearBlobPreflights(); throw error; }
+    } catch (error) { this.objectSizes.delete(this.objectURL(id, '.blob').href); this.clearBlobPreflights(); throw error; }
   }
   async putBlob(id, data) {
     checkHash(id);
@@ -524,9 +627,14 @@ class DavRemote {
       checkedRevision(got, snapshot.id);
     });
     this.revisions.set(snapshot.id, snapshot);
+    if (this.revisionCacheStore && !this.cachedRevisions.has(snapshot.id)) {
+      this.cachedRevisions.set(snapshot.id, snapshot);
+      this.revisionCacheDirty = true;
+    }
   }
   async listRevisions() {
     this.clearBlobPreflights();
+    await this._ensureRevisionCache();
     const listing = await this.propfind(this.folder, 1, true);
     if (listing === null) {
       if (this.revisions.size || this.created) throw new Error('远端版本目录消失；已停止同步。');
@@ -542,20 +650,19 @@ class DavRemote {
       if (collection || !match) throw new Error('专用 WebDAV 版本目录内存在未知条目；已停止同步。');
       if (match[2] === 'json') ids.push(match[1]);
     }
-    this.rememberObjects([...listing.keys()].map(name => new URL(name, this.folder).href));
+    const sizes = new Map();
+    if (listing.meta) {
+      for (const [name, info] of listing.meta) {
+        if (!info.collection && Number.isSafeInteger(info.size) && info.size >= 0) {
+          sizes.set(new URL(name, this.folder).href, info.size);
+        }
+      }
+    }
+    this.rememberObjects([...listing.keys()].map(name => new URL(name, this.folder).href), sizes);
     for (const id of this.revisions.keys()) {
       if (!listing.has(id + '.json')) throw new Error('远端缺少以前确认的版本；已停止同步。');
     }
-    const missing = ids.filter(id => !this.revisions.has(id));
-    let next = 0;
-    // Verify only new revisions on subsequent polls, with bounded parallel GETs.
-    await Promise.all(Array.from({ length: Math.min(4, missing.length) }, async () => {
-      while (next < missing.length) {
-        const id = missing[next++];
-        const data = await this.read(this.objectURL(id, '.json'), REV_LIMIT);
-        this.revisions.set(id, checkedRevision(data, id));
-      }
-    }));
+    await this._resolveMissingRevisions(ids, async id => checkedRevision(await this.read(this.objectURL(id, '.json'), REV_LIMIT), id));
     const revisions = ids.map(id => this.revisions.get(id));
     for (const rev of revisions) {
       if (rev.blob !== null && !listing.has(rev.blob + '.blob')) throw new Error('远端版本引用的附件缺失；已停止同步。');
@@ -647,7 +754,7 @@ const { indexRevisions, isConflictPath, makeRevision, project, safePath, validat
 
 const { base64, fromBase64, sha256, randomUUID } = require('./bytes');
 const { parallel } = require('./sharded');
-const { parentDirectory, underDirectory, forgetDirectory, residualDirectories } = require('./directories');
+const { parentDirectory, underDirectory, directoryRecord, forgetDirectory, residualDirectories } = require('./directories');
 
 const hashOf = async bytes => bytes === null ? null : sha256(bytes);
 const sameIds = (a, b) => a.length === b.length && a.every((id, i) => id === b[i]);
@@ -713,6 +820,11 @@ class SyncEngine {
     this.staleCopies = new Map();
     this.retainedDirectories = retainedDirectories;
     this.emptyDirectories = [];
+    if (typeof this.remote.attachRevisionCache === 'function' &&
+        typeof this.state.loadRevisionCache === 'function' &&
+        typeof this.state.saveRevisionCache === 'function') {
+      this.remote.attachRevisionCache(this.state);
+    }
   }
 
   sync(options = {}) { return this._enqueue(() => this._run(undefined, options)); }
@@ -907,14 +1019,18 @@ class SyncEngine {
       receiptSupported, receiptSequence, completedOperations: new Set(), receiptsNeedCleanup: false,
       cleanupPaths: new Set(), appliedDeletions: new Set() };
     s.savedSnapshot = disk === null ? null : JSON.stringify(this._snapshot(s));
-    for (const r of await this.remote.listRevisions()) {
+    for (const r of await this.remote.listRevisions({ full: this.full })) {
       validateRevision(r);
       s.revs.set(r.id, r);
     }
     for (const id of s.known) {
       if (!s.revs.has(id)) throw new Error('Remote history is incomplete: previously seen revision missing: ' + id);
     }
-    project(s.revs.values());
+    const initialSnapshot = snapshot(s.revs);
+    s.initialSnapshot = initialSnapshot;
+    s.initialRevsCount = s.revs.size;
+    s.revsByPath = new Map();
+    for (const [path, history] of initialSnapshot.byPath) s.revsByPath.set(path, [...history]);
     for (const [physical, binding] of s.files) {
       checkPhysical(physical);
       safePath(binding.path);
@@ -1000,19 +1116,25 @@ class SyncEngine {
     return this.observed.get(physical);
   }
 
-  async _ackPush(s, result) {
+  async _ackPush(s, result, { recovering = false } = {}) {
     const { rev, physical, bytes, staged } = s.pending;
     validateRevision(rev);
     checkPhysical(physical);
+    let data = null;
     if (rev.blob !== null) {
       if (!staged && typeof bytes !== 'string') throw new Error('Missing staged content for ' + physical);
-      const data = staged ? await this.state.readStaged(rev.blob) : fromBase64(bytes);
+      data = staged ? await this.state.readStaged(rev.blob) : fromBase64(bytes);
       if (!data || data.byteLength > MAX_BYTES) throw new Error('Missing or oversized staged content for ' + physical);
       if (await this._hash(data) !== rev.blob) throw new Error('Staged content checksum mismatch: ' + physical);
       await this.remote.putBlob(rev.blob, data);
     }
     // A retry always publishes the exact same document and identifier.
     await this.remote.putRevision(rev);
+    if (!s.revs.has(rev.id) && s.revsByPath) {
+      let list = s.revsByPath.get(rev.path);
+      if (!list) { list = []; s.revsByPath.set(rev.path, list); }
+      list.push(rev);
+    }
     s.revs.set(rev.id, rev);
     if (!s.known.has(rev.id)) { s.known.add(rev.id); s.changed = true; }
     this._bind(s, physical, rev.blob === null ? null : { path: rev.path, blob: rev.blob, parents: [rev.id] });
@@ -1021,7 +1143,9 @@ class SyncEngine {
     await this._completeOperation(s, rev.blob === null ? null : { path: rev.path, blob: rev.blob, parents: [rev.id] }, absent, [rev.id]);
     await this._finishPending(s);
     if (staged) await this.state.clearStaged(rev.blob);
-    this.local.invalidate?.(physical); // Refresh the persistent hint from the saved file at flush.
+    if (recovering) this.local.invalidate?.(physical);
+    else if (rev.blob !== null && data && this.local.recordHash) await this.local.recordHash(physical, rev.blob, data.byteLength);
+    else this.local.invalidate?.(physical);
     result.uploaded++;
     await this._checkpointProgress(s);
   }
@@ -1030,7 +1154,8 @@ class SyncEngine {
     checkSize(data, physical);
     const rev = makeRevision({ path, parents, blob: await this._hash(data), device: this.device });
     // Check that a new conflict, including its generated filename, is representable before publication.
-    project([...s.revs.values()].filter(r => r.path === path).concat(rev));
+    const pathRevs = s.revsByPath?.get(path) || [...s.revs.values()].filter(r => r.path === path);
+    project(pathRevs.concat(rev));
     if (s.reviewed.delete(path)) s.changed = true;
     s.pending = { kind: 'push', physical, rev };
     if (data !== null && this.state.stageBlob && this.state.readStaged && this.state.clearStaged) {
@@ -1056,7 +1181,7 @@ class SyncEngine {
       this.local.invalidate?.(physical);
       return;
     }
-    if (s.pending.kind === 'push') return this._ackPush(s, result);
+    if (s.pending.kind === 'push') return this._ackPush(s, result, { recovering: true });
     if (s.pending.kind !== 'apply') throw new Error('Unknown sync journal entry');
     const { physical, next } = s.pending;
     checkPhysical(physical);
@@ -1301,6 +1426,7 @@ class SyncEngine {
     if (!this.full) for (const [physical, entry] of this.staleCopies) {
       if (!sameIds(entry.tips, before.tips.get(physical) || [])) changed.add(physical);
     }
+    if (this.full) this.onProgress?.({ phase: 'scan' });
     const listed = this.full ? await this.local.list() : [...changed];
     const paths = new Set(this.full ? [...listed, ...s.files.keys()] : listed);
     const sizes = new Map();
@@ -1332,7 +1458,7 @@ class SyncEngine {
     for (const physical of paths) {
       this.nextStaleCopies.delete(physical);
       const base = s.files.get(physical);
-      if (base && this.local.hash && await this._observedHash(physical) === base.blob) continue;
+      if (base && this.local.hash && (this.full || !this.dirty.has(physical)) && await this._observedHash(physical) === base.blob) continue;
       // Only history-bearing, unbound paths need this classification. Ordinary
       // initial uploads keep the original read path and accounting unchanged.
       if (!base && !isConflictPath(physical) && !s.absent.has(physical) && before.byPath.has(physical)) {
@@ -1342,6 +1468,8 @@ class SyncEngine {
       const size = await sizeOf(physical);
       candidates.push({ physical, base, size: size === undefined ? MAX_BYTES : size === null ? 0 : size });
     }
+    let uploadDone = 0;
+    const uploadTotal = candidates.length;
     for (const batch of this._batches(candidates)) {
       try {
         await parallel(batch, async row => {
@@ -1382,7 +1510,11 @@ class SyncEngine {
           this.local.checkActive?.();
           await this._push(s, row.physical, row.path, row.parents, row.data, result);
           row.data = null;
+          uploadDone++;
+          this.onProgress?.({ phase: 'upload', done: uploadDone, total: uploadTotal });
         }
+        uploadDone = Math.min(uploadTotal, uploadDone + (batch.length - pushes.length));
+        if (pushes.length) this.onProgress?.({ phase: 'upload', done: uploadDone, total: uploadTotal });
       } finally {
         for (const row of batch) row.data = null;
       }
@@ -1421,6 +1553,8 @@ class SyncEngine {
       if (size !== null && (!Number.isSafeInteger(size) || size < 0 || size > MAX_BYTES)) throw new Error('Invalid remote blob size');
       row.size = size === null ? MAX_BYTES : size;
     }, this.concurrency);
+    let downloadDone = 0;
+    const downloadTotal = plans.filter(row => row.next).length;
     for (const batch of this._batches(plans)) {
       try {
         await parallel(batch, async row => {
@@ -1443,8 +1577,22 @@ class SyncEngine {
             this._bind(s, physical, next);
             if (absent) this._setAbsent(s, absent.path, absent.parents);
             await this._completeOperation(s, next, absent, known);
-            if (next) result.downloaded++;
-            else {
+            if (next) {
+              result.downloaded++;
+              if (this.local.directorySnapshot) {
+                let dir = parentDirectory(physical);
+                if (!this.local.directorySnapshot.has(dir)) {
+                  const chain = [];
+                  while (dir && !this.local.directorySnapshot.has(dir)) { chain.push(dir); dir = parentDirectory(dir); }
+                  for (let i = chain.length - 1; i >= 0; i--) {
+                    const current = chain[i], parent = parentDirectory(current);
+                    this.local.directorySnapshot.set(current, directoryRecord());
+                    this.local.directorySnapshot.get(parent)?.folders.add(current);
+                  }
+                }
+                this.local.directorySnapshot.get(parentDirectory(physical))?.files.add(physical);
+              }
+            } else {
               result.deleted++; s.appliedDeletions.add(physical);
               this.local.directorySnapshot?.get(parentDirectory(physical))?.files.delete(physical);
             }
@@ -1455,6 +1603,10 @@ class SyncEngine {
           await this._finishPending(s);
           await this._checkpointProgress(s);
           row.data = null;
+          if (next) {
+            downloadDone++;
+            this.onProgress?.({ phase: 'download', done: downloadDone, total: downloadTotal });
+          }
         }
       } finally {
         for (const row of batch) row.data = null;
@@ -1468,19 +1620,20 @@ class SyncEngine {
     finally { this.remote.clearBlobPreflights?.(); }
   }
 
-  async _pruneDirectories(s, view, deferred, result) {
+  async _pruneDirectories(s, view, deferred, result, callbacks = {}) {
     if (!this.local.pruneEmptyDirectories) return;
-    const directories = new Set(), protectedDirectories = new Set();
+    const directories = new Set(), protectedDirectories = new Set(), appliedParents = new Set();
     const parents = (name, target) => {
       for (let slash = name.lastIndexOf('/'); slash > 0; slash = name.lastIndexOf('/', slash - 1)) {
         target.add(name.slice(0, slash));
       }
     };
+    for (const name of s.appliedDeletions) parents(name, appliedParents);
     // Desktop only prunes files actually removed by this round's successful
     // apply CAS. Local edits, old tombstones and crash recovery are not origins.
     // Keep the legacy mobile adapter's opt-in/test behavior unchanged.
     if (this.local.syncAppliedDirectoryCleanup) {
-      for (const name of s.appliedDeletions) parents(name, directories);
+      for (const dir of appliedParents) directories.add(dir);
     } else {
       for (const name of this.full ? s.absent.keys() : s.cleanupPaths) {
         const versions = view.versions.get(name);
@@ -1494,9 +1647,57 @@ class SyncEngine {
     for (const dir of this.retainedDirectories()) {
       protectedDirectories.add(dir); parents(dir, protectedDirectories);
       for (const candidate of directories) if (candidate.startsWith(dir + '/')) protectedDirectories.add(candidate);
+      for (const candidate of appliedParents) if (candidate.startsWith(dir + '/')) protectedDirectories.add(candidate);
     }
-    for (const dir of protectedDirectories) directories.delete(dir);
+    for (const dir of protectedDirectories) { directories.delete(dir); appliedParents.delete(dir); }
     if (directories.size) result.cleanedDirectories = await this.local.pruneEmptyDirectories(directories);
+    if (this.local.directoryCleanupBlocked && appliedParents.size &&
+        typeof callbacks.autoTrashDirectory === 'function' && typeof this.local.inspectDirectories === 'function') {
+      const eligibleFromRecords = records => {
+        const eligible = new Map();
+        if (!records) return eligible;
+        const ordered = [...records.keys()].filter(Boolean).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b));
+        for (const dir of ordered) {
+          const record = records.get(dir);
+          if (!appliedParents.has(dir) || record.blocked || record.files.size > 0) continue;
+          let count = 0, blocked = false;
+          for (const child of record.folders) {
+            const e = eligible.get(child);
+            if (!e) { blocked = true; break; }
+            count += e.totalCount;
+          }
+          if (!blocked) eligible.set(dir, { path: dir, totalCount: 1 + count });
+        }
+        return eligible;
+      };
+      const roots = [...appliedParents].filter(d => !appliedParents.has(parentDirectory(d))).sort();
+      const topCandidates = [];
+      for (const root of roots) {
+        try {
+          const records = await this.local.inspectDirectories(root);
+          const eligible = eligibleFromRecords(records);
+          for (const entry of eligible.values()) {
+            if (!eligible.has(parentDirectory(entry.path))) topCandidates.push(entry);
+          }
+        } catch {}
+      }
+      topCandidates.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+      const cleaned = new Set();
+      for (const entry of topCandidates) {
+        try {
+          const ok = await callbacks.autoTrashDirectory(entry.path, async () => {
+            const fresh = await this.local.inspectDirectories(entry.path);
+            return eligibleFromRecords(fresh).has(entry.path) ? fresh : null;
+          });
+          if (ok === true) {
+            result.cleanedDirectories += entry.totalCount;
+            forgetDirectory(this.local.directorySnapshot, entry.path);
+            for (const d of appliedParents) if (underDirectory(d, entry.path)) cleaned.add(d);
+          }
+        } catch {}
+      }
+      if ([...appliedParents].every(d => cleaned.has(d))) this.local.directoryCleanupBlocked = false;
+    }
   }
 
   async _restoreStaged(s, tx) {
@@ -1519,6 +1720,7 @@ class SyncEngine {
     // A failed sync may leave a journal. Never authorize directory cleanup using
     // an older successful round until a new successful round restores context.
     this.directoryContext = null;
+    this.onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     const result = counts();
     const started = Date.now();
     this.stats = result.stats;
@@ -1535,6 +1737,7 @@ class SyncEngine {
       if (this.remote.request) this.remote.request.stats = result.stats;
     }
     await this.local.beginRound?.({ deep: options.deep === true });
+    this.onProgress?.({ phase: 'list' });
     let s;
     await this.local.recover?.(async tx => {
       // Ordinary local crash recovery still works offline. Only a genuinely
@@ -1547,7 +1750,7 @@ class SyncEngine {
     // Finish an old embedded intent through its original durable snapshot path
     // before subsequent operations start using the independent pending file.
     if (s.legacyPending) { s.legacyPending = false; s.splitJournal = true; }
-    const before = snapshot(s.revs);
+    const before = s.revs.size === s.initialRevsCount ? s.initialSnapshot : snapshot(s.revs);
     if (selected !== undefined) {
       await this._resolve(s, selected, before, result);
     }
@@ -1588,9 +1791,11 @@ class SyncEngine {
     result.deferred = result.deferredPaths.length;
     await this._save(s);
     await this.local.flush?.();
+    await this.remote.flushRevisionCache?.();
     // File transactions, receipts and deletion baselines must be durable before
     // cosmetic directory cleanup. A failed cleanup is safe to retry in full.
-    await this._pruneDirectories(s, after, deferred, result);
+    this.onProgress?.({ phase: 'cleanup' });
+    await this._pruneDirectories(s, after, deferred, result, { autoTrashDirectory: options.autoTrashDirectory });
     result.directoryCleanupBlocked = !!this.local.directoryCleanupBlocked;
     for (const [path, entry] of this.nextStaleCopies) {
       const versions = after.versions.get(path);
@@ -1605,9 +1810,12 @@ class SyncEngine {
     this.directoryContext = { history: [...after.byPath.keys()],
       protectedPaths: [...after.files.keys(), ...s.files.keys(), ...deferred, ...this.staleCopies.keys(),
         ...(s.pending ? [s.pending.physical] : [])] };
-    if (this.full) this.emptyDirectories = this._residualDirectories(this.local.directorySnapshot);
+    if (this.full || (s.appliedDeletions.size > 0 && this.local.directorySnapshot)) {
+      this.emptyDirectories = this._residualDirectories(this.local.directorySnapshot);
+    }
     result.emptyDirectories = this.emptyDirectories;
     result.stats.durationMs = Date.now() - started;
+    this.onProgress = null;
     return result;
   }
 
@@ -1628,6 +1836,7 @@ const fsp = fs.promises;
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { directoryRecord, forgetDirectory } = require('./directories');
+const { validateRevision } = require('./protocol');
 
 const hash = (bytes, stats) => {
   if (stats) stats.hashBytes += typeof bytes === 'string' ? Buffer.byteLength(bytes) : bytes.byteLength;
@@ -1698,7 +1907,9 @@ class DiskState {
   constructor(directory, url, user) {
     // Bind sync ancestry to both the collection and the account.
     const key = hash(JSON.stringify([new URL(url).href.replace(/\/+$/, ''), user]));
+    this.key = key;
     this.file = path.join(directory, 'state-' + key + '.json');
+    this.revisionCacheFile = path.join(directory, 'rev-cache-' + key + '.ndjson');
     this.pendingFile = path.join(directory, 'pending-' + key + '.json');
     this.receiptDirectory = path.join(directory, 'completed-' + key);
     this.receiptSequence = undefined;
@@ -1710,6 +1921,22 @@ class DiskState {
     return data === null ? null : JSON.parse(data.toString('utf8'));
   }
   async save(value) { atomicWrite(this.file, JSON.stringify(value)); }
+  async loadRevisionCache() {
+    try {
+      const data = readBytes(this.revisionCacheFile);
+      if (data === null) return [];
+      const rows = [];
+      for (const line of data.toString('utf8').split('\n')) {
+        if (!line) continue;
+        try { rows.push(validateRevision(JSON.parse(line))); } catch {}
+      }
+      return rows;
+    } catch { return []; }
+  }
+  async saveRevisionCache(revisions) {
+    const content = revisions.map(rev => JSON.stringify(rev)).join('\n') + (revisions.length ? '\n' : '');
+    atomicWrite(this.revisionCacheFile, content);
+  }
   async loadPending() {
     const data = readBytes(this.pendingFile);
     if (data === null) return null;
@@ -2193,6 +2420,8 @@ module.exports={migrateStorage,rollbackStorage,verifyObject};
 'use strict';
 const { directoryRecord } = require('./directories');
 const { bytes, text, arrayBuffer, digest, sha256, randomUUID } = require('./bytes');
+const { validateRevision } = require('./protocol');
+const { parallel } = require('./sharded');
 
 // Native requestUrl buffers responses; keep mobile files below a conservative cap.
 const MOBILE_LIMIT = 128 * 1024 * 1024;
@@ -2244,7 +2473,6 @@ function mobileRequest(requestUrl, active = () => true) {
     }
     const response = await send({ url: url.href, method, headers: nativeHeaders,
       ...(body === undefined ? {} : { body: arrayBuffer(body) }), throw: false });
-    if (!active()) throw mobileError('MOBILE_PAUSED');
     if (!(response.arrayBuffer instanceof ArrayBuffer)) throw mobileError('MOBILE_TOO_LARGE');
     if (response.status === 200 && expectedLength !== null && response.arrayBuffer.byteLength !== expectedLength) throw mobileError('MOBILE_RANGE_INVALID');
     if (response.arrayBuffer.byteLength > Math.min(limit, MOBILE_LIMIT)) throw mobileError('MOBILE_TOO_LARGE');
@@ -2291,11 +2519,12 @@ class AdapterIO {
     try { await this.adapter.copy(from, to); return true; }
     catch (err) { if (await this.adapter.exists(to)) return false; throw err; }
   }
-  async writeFresh(path, value) {
+  async writeFresh(path, value, knownHash = null) {
     const b = bytes(value);
     if (await this.adapter.exists(path)) throw new Error('暂存路径已经存在。');
     await this.adapter.writeBinary(path, arrayBuffer(b));
-    if (await this.hashOf(await AdapterIO.prototype.read.call(this, path)) !== await this.hashOf(b)) throw new Error('本地暂存写入校验失败。');
+    const expected = knownHash || await this.hashOf(b);
+    if (await this.hashOf(await AdapterIO.prototype.read.call(this, path)) !== expected) throw new Error('本地暂存写入校验失败。');
   }
 }
 
@@ -2316,20 +2545,32 @@ class MobileState extends AdapterIO {
     super(adapter);
     this.directory = directory + '/mobile-state-' + digest(JSON.stringify([new URL(url).href.replace(/\/+$/, ''), user]));
     this.pendingFile = this.directory + '/pending.json';
+    this.revisionCacheFile = this.directory + '/rev-cache.ndjson';
     this.latest = undefined;
+    this.cachedSlots = new Map();
     this.receiptSequence = undefined;
     this.receiptFloor = 0;
   }
   async snapshots() {
     const valid = []; let present = 0;
     for (const slot of [0,1]) {
-      const b = await this.read(this.directory + '/state-' + slot + '.json');
-      if (b === null) continue;
+      const file = this.directory + '/state-' + slot + '.json';
+      const st = await this.adapter.stat(file);
+      if (!st) { this.cachedSlots.delete(slot); continue; }
       present++;
+      const cached = this.cachedSlots.get(slot);
+      if (cached && Number.isFinite(st.mtime) && st.mtime === cached.mtime && st.size === cached.size && Date.now() - st.mtime >= 2000) {
+        valid.push(cached.entry);
+        continue;
+      }
+      const b = await super.read(file, MOBILE_LIMIT, st);
+      if (b === null) { this.cachedSlots.delete(slot); continue; }
       try {
         const row = JSON.parse(text(b));
         if (Number.isSafeInteger(row.sequence) && row.sequence > 0 && typeof row.payload === 'string' && await this.hashOf(row.payload) === row.hash) {
-          valid.push({ ...row, slot, state: JSON.parse(row.payload) });
+          const entry = { ...row, slot, state: JSON.parse(row.payload) };
+          if (Number.isFinite(st.mtime)) this.cachedSlots.set(slot, { mtime: st.mtime, size: st.size, entry });
+          valid.push(entry);
         }
       } catch { /* Validation below stops on corruption of a committed slot. */ }
     }
@@ -2339,27 +2580,54 @@ class MobileState extends AdapterIO {
   async load() {
     const latest = (await this.snapshots())[0];
     this.latest = latest ? { slot: latest.slot, sequence: latest.sequence } : null;
-    return latest?.state ?? null;
+    return latest ? structuredClone(latest.state) : null;
   }
   async save(value) {
     await this.mkdir(this.directory);
     if (this.latest === undefined) await this.load();
     const latest = this.latest;
     const slot = latest ? 1 - latest.slot : 0;
+    const sequence = (latest?.sequence || 0) + 1;
     const payload = JSON.stringify(value);
-    const encoded = JSON.stringify({ sequence: (latest?.sequence || 0) + 1, payload, hash: await this.hashOf(payload) });
+    const payloadHash = await this.hashOf(payload);
+    const encoded = JSON.stringify({ sequence, payload, hash: payloadHash });
     const target = this.directory + '/state-' + slot + '.json';
     const tmp = this.directory + '/writing-' + randomUUID();
     try {
       await this.writeFresh(tmp, encoded);
       if (await this.adapter.exists(target)) await this.adapter.remove(target);
       await this.adapter.rename(tmp, target);
-      this.latest = { slot, sequence: (latest?.sequence || 0) + 1 };
+      this.latest = { slot, sequence };
+      const st = await this.adapter.stat(target);
+      if (st && Number.isFinite(st.mtime)) {
+        this.cachedSlots.set(slot, { mtime: st.mtime, size: st.size, entry: { sequence, payload, hash: payloadHash, slot, state: structuredClone(value) } });
+      } else this.cachedSlots.delete(slot);
     } catch (err) {
       // A failed rename may have completed before its response was lost.
       this.latest = undefined;
+      this.cachedSlots.clear();
       throw err;
     }
+  }
+  async loadRevisionCache() {
+    try {
+      const data = await this.read(this.revisionCacheFile);
+      if (data === null) return [];
+      const rows = [];
+      for (const line of text(data).split('\n')) {
+        if (!line) continue;
+        try { rows.push(validateRevision(JSON.parse(line))); } catch {}
+      }
+      return rows;
+    } catch { return []; }
+  }
+  async saveRevisionCache(revisions) {
+    await this.mkdir(this.directory);
+    const payload = revisions.map(rev => JSON.stringify(rev)).join('\n') + (revisions.length ? '\n' : '');
+    const tmp = this.directory + '/rev-cache-writing-' + randomUUID();
+    await this.adapter.writeBinary(tmp, arrayBuffer(payload));
+    if (await this.adapter.exists(this.revisionCacheFile)) await this.adapter.remove(this.revisionCacheFile);
+    await this.adapter.rename(tmp, this.revisionCacheFile);
   }
   async loadPending() {
     const data = await this.read(this.pendingFile);
@@ -2487,6 +2755,7 @@ class MobileVault extends AdapterIO {
     this.cacheFile = this.privateDir + '/mobile-hash-cache.json';
     this.hashCache = new Map();
     this.statHints = new Map();
+    this.readStamps = new Map();
     this.cacheWarm = new Set();
     this.cacheLoaded = false;
     this.cacheDirty = false;
@@ -2501,7 +2770,14 @@ class MobileVault extends AdapterIO {
     return name;
   }
   checkActive() { if (!this.active()) throw new Error('同步已暂停；请返回 Obsidian 前台。'); }
-  async read(name, limit = MOBILE_LIMIT) { this.checkActive(); return super.read(this.path(name), Math.min(MOBILE_LIMIT, limit)); }
+  async read(name, limit = MOBILE_LIMIT) {
+    this.checkActive();
+    const safe = this.path(name);
+    const stat = await this.adapter.stat(safe);
+    const value = await super.read(safe, Math.min(MOBILE_LIMIT, limit), stat);
+    this.readStamps.set(safe, stat && value ? { mtime: stat.mtime, size: stat.size, length: value.length } : null);
+    return value;
+  }
   async size(name) {
     this.checkActive(); this.path(name);
     const stat = this.statHints.has(name) ? this.statHints.get(name) : await this.adapter.stat(name);
@@ -2513,6 +2789,7 @@ class MobileVault extends AdapterIO {
   }
   beginRound({ deep = false } = {}) {
     this.statHints.clear();
+    this.readStamps.clear();
     this.deep = deep;
     this.directoryCleanupBlocked = false;
   }
@@ -2538,6 +2815,24 @@ class MobileVault extends AdapterIO {
     if (this.hashCache.delete(name)) this.cacheDirty = true;
     this.statHints.delete(name);
     this.cacheWarm.add(name);
+  }
+  async recordHash(name, hash, size) {
+    this.path(name); await this.loadCache();
+    this.cacheWarm.delete(name);
+    const before = this.readStamps.get(name);
+    this.readStamps.delete(name);
+    const after = await this.adapter.stat(name);
+    if (before && after && after.type === 'file' && Number.isFinite(before.mtime) &&
+        after.mtime === before.mtime && after.size === before.size && before.size === size && before.length === size) {
+      const cached = this.hashCache.get(name);
+      if (!cached || cached.mtime !== after.mtime || cached.size !== after.size || cached.hash !== hash) {
+        this.hashCache.set(name, { mtime: after.mtime, size: after.size, hash });
+        this.cacheDirty = true;
+      }
+      this.statHints.set(name, after);
+    } else {
+      this.invalidate(name);
+    }
   }
   async hash(name) {
     this.checkActive(); this.path(name); await this.loadCache();
@@ -2586,23 +2881,32 @@ class MobileVault extends AdapterIO {
     const visit = async dir => {
       const listed = await this.adapter.list(dir);
       const record = directoryRecord(); directories.set(dir, record);
-      for (const p of [...listed.files, ...listed.folders]) {
+      for (const p of listed.folders) {
+        if ((dir ? !p.startsWith(dir + '/') : p.startsWith('/')) || p.slice(dir ? dir.length + 1 : 0).includes('/')) throw new Error('本地目录清单无效。');
+        if (p.split('/').some(v => v.startsWith('.')) || p.split('/')[0].toLowerCase() === this.configDir.toLowerCase()) { record.blocked = true; continue; }
+        this.path(p);
+        record.folders.add(p);
+        await visit(p);
+      }
+      for (const p of listed.files) {
         // Validate adapter output rather than accidentally scanning beyond the vault.
         if ((dir ? !p.startsWith(dir + '/') : p.startsWith('/')) || p.slice(dir ? dir.length + 1 : 0).includes('/')) throw new Error('本地目录清单无效。');
         if (p.split('/').some(v => v.startsWith('.')) || p.split('/')[0].toLowerCase() === this.configDir.toLowerCase()) { record.blocked = true; continue; }
         this.path(p);
-        if (listed.folders.includes(p)) { record.folders.add(p); await visit(p); }
-        else {
-          record.files.add(p);
-          const st = await this.adapter.stat(p);
-          if (!st || st.type !== 'file') throw new Error('扫描期间文件发生变化，请重试。');
-          if (st.size > MOBILE_LIMIT) throw new Error('手机单个文件上限为 128 MiB：' + p);
-          this.statHints.set(p, st);
-          files.push(p);
-        }
+        record.files.add(p);
+        files.push(p);
       }
     };
-    await visit(''); this.directorySnapshot = directories; return files;
+    await visit('');
+    await parallel(files, async p => {
+      this.checkActive();
+      const st = await this.adapter.stat(p);
+      if (!st || st.type !== 'file') throw new Error('扫描期间文件发生变化，请重试。');
+      if (st.size > MOBILE_LIMIT) throw new Error('手机单个文件上限为 128 MiB：' + p);
+      this.statHints.set(p, st);
+    }, 16);
+    this.directorySnapshot = directories;
+    return files;
   }
   async pruneEmptyDirectories(directories) {
     const ordered = [...new Set(directories)];
@@ -2661,11 +2965,15 @@ class MobileVault extends AdapterIO {
       if ((await this.adapter.stat(name))?.type !== 'folder') return false;
       const record = directoryRecord(); records.set(name, record);
       const listed = await this.adapter.list(name);
-      for (const p of [...listed.files, ...listed.folders]) {
+      for (const p of listed.folders) {
         if (!p.startsWith(name + '/') || p.slice(name.length + 1).includes('/')) throw new Error('本地目录清单无效。');
         if (p.split('/').some(v => v.startsWith('.'))) { record.blocked = true; continue; }
-        if (listed.folders.includes(p)) { record.folders.add(p); if (!await visit(p)) record.blocked = true; }
-        else record.files.add(p);
+        record.folders.add(p); if (!await visit(p)) record.blocked = true;
+      }
+      for (const p of listed.files) {
+        if (!p.startsWith(name + '/') || p.slice(name.length + 1).includes('/')) throw new Error('本地目录清单无效。');
+        if (p.split('/').some(v => v.startsWith('.'))) { record.blocked = true; continue; }
+        record.files.add(p);
       }
       return true;
     };
@@ -2742,11 +3050,12 @@ class MobileVault extends AdapterIO {
     if (next !== null && bytes(next).length > MOBILE_LIMIT) throw new Error('手机单个文件上限为 128 MiB。');
     const before = await this.read(name);
     if (await this.hashOf(before) !== expected || !this.guard(name, before)) return false;
-    if (await this.hashOf(next) === expected) return true;
+    const nextHash = await this.hashOf(next);
+    if (nextHash === expected) return true;
     await this.mkdir(this.privateDir);
     await this.adapter.mkdir(this.transaction);
-    if (next !== null) await this.writeFresh(this.transaction + '/next', next);
-    await this.writeFresh(this.transaction + '/intent.json', JSON.stringify({ name, expected, next: await this.hashOf(next) }));
+    if (next !== null) await this.writeFresh(this.transaction + '/next', next, nextHash);
+    await this.writeFresh(this.transaction + '/intent.json', JSON.stringify({ name, expected, next: nextHash }));
     this.checkActive();
     const checked = await this.read(name);
     if (await this.hashOf(checked) !== expected || !this.guard(name, checked)) { await this.finish(); return false; }
@@ -2815,7 +3124,7 @@ const { underDirectory } = require('./directories');
 const { createConfirmationModal, confirmationKeys, confirmationCount } = require('./confirmations');
 const ConfirmationModal = createConfirmationModal({ Modal, Notice, Setting });
 
-const defaults = { url: '', username: '', secret: '', device: Platform.isMobile ? (Platform.isIosApp ? 'iPhone' : 'Android') : require('node:os').hostname().split('.')[0], auto: false, retainedEmptyDirectories: [] };
+const defaults = { url: '', username: '', secret: '', device: Platform.isMobile ? (Platform.isIosApp ? 'iPhone' : 'Android') : require('node:os').hostname().split('.')[0], auto: false, mobileDebounceSeconds: 3, autoCleanEmptyDirectories: true, retainedEmptyDirectories: [] };
 const activeVaults = Symbol.for('obsidian-webdav-versions.active');
 
 class ResolveModal extends Modal {
@@ -2846,6 +3155,11 @@ class SyncSettings extends PluginSettingTab {
       .addButton(b => b.setButtonText('重置').onClick(async () => {
         if (await p.saveRetainedDirectories([], true)) this.display();
       }));
+    if (p.result?.emptyDirectories?.length) {
+      new Setting(el).setName(`发现 ${p.result.emptyDirectories.length} 个可清理的空文件夹`)
+        .setDesc('打开确认窗口逐项清理或保留。')
+        .addButton(b => b.setButtonText('查看并清理').onClick(() => p.openConfirmations()));
+    }
     if (Platform.isMobile) el.createEl('p', { text: '手机测试版：单个文件最多 128 MiB；首次接入先使用独立测试库，保持应用在前台。' });
     new Setting(el).setName('WebDAV 文件夹地址').setDesc('填写各设备共用的专用文件夹的完整 HTTPS 地址。请先在飞牛中建好该文件夹。')
       .addText(t => t.setPlaceholder('https://nas.example/笔记同步/').setValue(draft.url).onChange(v => { draft.url = v.trim(); }));
@@ -2854,8 +3168,14 @@ class SyncSettings extends PluginSettingTab {
       .addComponent(container => new SecretComponent(this.app, container).setValue(draft.secret).onChange(v => { draft.secret = v; }));
     new Setting(el).setName('设备名称').setDesc('用于辨认冲突副本，例如 iPhone、MacBook 或 Mac mini。')
       .addText(t => t.setValue(draft.device).onChange(v => { draft.device = v.trim(); }));
-    new Setting(el).setName('自动同步').setDesc('首次与回到前台时全量同步；文件变更后手机等待 15 秒、桌面等待 5 秒。空闲轮询从 60 秒逐步延长至 300 秒，每 10 分钟全量检查。首次配置先手动同步，手机请等到已同步再离开。')
+    new Setting(el).setName('自动同步').setDesc(`首次与长时离开后回到前台时全量同步；文件变更后手机等待 ${draft.mobileDebounceSeconds ?? 3} 秒、桌面等待 5 秒。空闲轮询从 60 秒逐步延长至 300 秒，每 10 分钟全量检查。首次配置先手动同步，手机请等到已同步再离开。`)
       .addToggle(t => t.setValue(draft.auto).onChange(v => { draft.auto = v; }));
+    if (Platform.isMobile) {
+      new Setting(el).setName('手机端编辑后同步等待（秒）').setDesc('范围 2–30 秒，默认 3 秒。改短可让编辑完更快同步，降低切后台中断概率。')
+        .addText(t => t.setPlaceholder('3').setValue(String(draft.mobileDebounceSeconds ?? 3)).onChange(v => { draft.mobileDebounceSeconds = v.trim(); }));
+      new Setting(el).setName('自动清理同步移除后变空的文件夹').setDesc('当其他设备删除或移走文件导致手机文件夹变空时，先检查系统/Obsidian 回收站设置，通过可恢复回收站安全移除。')
+        .addToggle(t => t.setValue(draft.autoCleanEmptyDirectories !== false).onChange(v => { draft.autoCleanEmptyDirectories = v; }));
+    }
     new Setting(el).addButton(b => b.setButtonText('测试连接').onClick(async () => {
       try { await p.remoteFor(draft).probe(); new Notice('已确认可读取 WebDAV 文件夹'); }
       catch (err) { new Notice('连接测试失败：' + err.message, 10000); }
@@ -2870,13 +3190,19 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
   async onload() {
     if (!this.app.secretStorage || !SecretComponent) throw new Error('请更新到 Obsidian 1.11.4 或更高版本。');
     this.settings = Object.assign({}, defaults, await this.loadData());
+    this.settings.mobileDebounceSeconds = this.validMobileDebounceSeconds(this.settings.mobileDebounceSeconds);
+    this.settings.autoCleanEmptyDirectories = this.settings.autoCleanEmptyDirectories !== false;
     this.settings.retainedEmptyDirectories = this.validRetainedDirectories(this.settings.retainedEmptyDirectories);
     this.directoryTokens = new Set();
+    this.suppressedDirectoryDeletes = new Set();
     this.stopped = false;
     this.ready = false;
+    this.drainingUntil = 0;
+    this.pausedMidSync = false;
     this.confirmationModal = null;
     this.lastPromptKeys = new Set();
     this.scheduler = new SyncScheduler({ mobile: Platform.isMobile,
+      debounceMs: Platform.isMobile ? this.mobileDebounceMs() : 5_000,
       setTimeout: (fn, ms) => window.setTimeout(fn, ms), clearTimeout: timer => window.clearTimeout(timer),
       run: () => this.autoSync(), enabled: () => this.ready && this.settings.auto && !this.stopped, active: () => this.isActive() });
     this.status = this.addStatusBarItem();
@@ -2898,6 +3224,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     for (const event of ['create', 'modify', 'rename', 'delete']) {
       this.registerEvent(this.app.vault.on(event, (file, previous) => {
         this.noteDirectoryEvent(file.path, event === 'rename' ? previous : null);
+        if (event === 'delete' && Array.isArray(file.children) && this.suppressedDirectoryDeletes.has(file.path)) return;
         const paths = [file.path, ...(event === 'rename' && previous ? [previous] : [])].filter(path => this.visible(path));
         // A folder rename may have no per-file events; rescan its descendants.
         if (paths.length) this.scheduler.change(Array.isArray(file.children) ? [] : paths, { full: Array.isArray(file.children) });
@@ -2905,10 +3232,26 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     }
     this.registerDomEvent(window, 'online', () => { this.scheduler.resetPoll(); this.schedule(1000); });
     this.registerDomEvent(document, 'visibilitychange', () => {
-      if (document.visibilityState !== 'hidden' && this.isActive()) this.scheduler.foreground();
-      else if (Platform.isMobile) this.scheduler.pause();
+      if (document.visibilityState !== 'hidden' && this.isActive()) {
+        this.drainingUntil = 0;
+        const resumeFast = this.pausedMidSync;
+        this.pausedMidSync = false;
+        this.scheduler.foreground();
+        if (resumeFast) this.scheduler.schedule(300);
+      } else if (Platform.isMobile) {
+        this.drainingUntil = this.busy ? Date.now() + 4_000 : 0;
+        this.scheduler.background();
+      }
     });
     this.app.workspace.onLayoutReady(() => { this.ready = true; this.scheduler.resetPoll(); this.schedule(1200); });
+  }
+  validMobileDebounceSeconds(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 3;
+    return Math.min(30, Math.max(2, Math.round(n)));
+  }
+  mobileDebounceMs() {
+    return this.validMobileDebounceSeconds(this.settings.mobileDebounceSeconds) * 1000;
   }
   visible(name) {
     const parts = name.split('/');
@@ -2924,16 +3267,20 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     if (s.device.length > 64 || /[\u0000-\u001f]/.test(s.device)) throw new Error('请使用简短的设备名称。');
     const password = this.app.secretStorage.getSecret(s.secret);
     if (!password) throw new Error('本机尚未配置所选 WebDAV 密码。');
-    return new DavRemote({ url: s.url, username: s.username, password, ...(Platform.isMobile ? { request: mobileRequest(requestUrl, () => this.isActive()) } : {}) });
+    return new DavRemote({ url: s.url, username: s.username, password, ...(Platform.isMobile ? { request: mobileRequest(requestUrl, () => this.engineActive()) } : {}) });
   }
   async configure(draft) {
     if (this.busy || this.configuring) throw new Error('请等当前操作完成再保存设置。');
     this.configuring = true;
     try {
       this.remoteFor(draft);
-      const settings = { ...draft, retainedEmptyDirectories: this.settings.retainedEmptyDirectories };
+      const settings = { ...draft,
+        mobileDebounceSeconds: this.validMobileDebounceSeconds(draft.mobileDebounceSeconds),
+        autoCleanEmptyDirectories: draft.autoCleanEmptyDirectories !== false,
+        retainedEmptyDirectories: this.settings.retainedEmptyDirectories };
       await this.saveData(settings);
       this.settings = settings;
+      this.scheduler.debounceMs = Platform.isMobile ? this.mobileDebounceMs() : 5_000;
       this.engine = null;
       this.result = null;
       this.confirmationModal?.close();
@@ -2950,7 +3297,10 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
       const view = leaf.view;
       if (view.file?.path === name && view.getMode?.() === 'source' && view.editor) {
-        if (!bytes || view.editor.getValue() !== text(bytes).replace(/\r\n/g, '\n')) return false;
+        if (!bytes) return false;
+        try {
+          if (view.editor.getValue() !== text(bytes).replace(/\r\n/g, '\n')) return false;
+        } catch { return false; }
       }
     }
     return true;
@@ -2962,7 +3312,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     const guard = (p, b) => this.editorMatches(p, b);
     let local, state;
     if (Platform.isMobile) {
-      local = new MobileVault(this.app.vault.adapter, this.app.vault.configDir, guard, () => this.isActive());
+      local = new MobileVault(this.app.vault.adapter, this.app.vault.configDir, guard, () => this.engineActive());
       state = new MobileState(this.app.vault.adapter, local.privateDir, s.url, s.username);
     } else {
       const { DiskVault, DiskState } = require('./local');
@@ -2976,6 +3326,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
   schedule(delay) { this.scheduler.schedule(delay); }
   autoSync() { if (this.ready && this.settings.auto && this.isActive() && !this.busy) return this.run('sync', false); }
   isActive() { return !this.stopped && (!Platform.isMobile || document.visibilityState !== 'hidden'); }
+  engineActive() { return this.isActive() || (!this.stopped && Platform.isMobile && this.busy && Date.now() < this.drainingUntil); }
   openConfirmations() {
     if (this.confirmationModal) return;
     this.lastPromptKeys = confirmationKeys(this.result);
@@ -3043,7 +3394,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     return !!token && !token.changed && this.isActive() && document.visibilityState !== 'hidden' &&
       Array.isArray(token.file?.children) && token.file.path === token.path &&
       this.app.vault.getAbstractFileByPath(token.path) === token.file &&
-      !this.app.workspace.getLeavesOfType('markdown').some(leaf => leaf.view.file && underDirectory(leaf.view.file.path, token.path));
+      !this.app.workspace.getLeavesOfType('markdown').some(leaf => leaf.view?.file && underDirectory(leaf.view.file.path, token.path));
   }
   async trashEmptyDirectory(path, token, inspect) {
     if (!this.directoryTrashCurrent(token)) return false;
@@ -3055,6 +3406,18 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     // 1.15.1 returns false when OS trash refuses; older public versions resolve
     // void on success. A refusal must not be reported as a cleaned directory.
     return await this.app.fileManager.trashFile(token.file) !== false;
+  }
+  async autoTrashEmptyDirectory(path, inspect) {
+    try { assertRecoverableTrash(this.app); }
+    catch { return false; }
+    const token = this.beginDirectoryTrash(path);
+    this.suppressedDirectoryDeletes.add(path);
+    try { return await this.trashEmptyDirectory(path, token, inspect); }
+    catch { return false; }
+    finally {
+      this.suppressedDirectoryDeletes.delete(path);
+      this.directoryTokens.delete(token);
+    }
   }
   async saveRetainedDirectories(paths, reset = false) {
     if (this.busy || this.configuring) { new Notice('请等当前操作完成再保留或重置。'); return false; }
@@ -3130,8 +3493,29 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     lock.add(key);
     this.busy = true;
     const ticket = this.scheduler.begin({ manual: notify, deep: mode === 'deep', resolve: mode === 'resolve' });
+    const liveMobileNotice = Platform.isMobile && typeof Notice.prototype?.setMessage === 'function' && typeof Notice.prototype?.hide === 'function';
+    let progressNotice = null;
+    let wakeLock = null;
+    const updateProgress = info => {
+      if (this.stopped || !info) return;
+      let textLabel = '同步中';
+      if (info.phase === 'list') textLabel = '正在检查远端清单…';
+      else if (info.phase === 'scan') textLabel = '正在扫描本地笔记…';
+      else if (info.phase === 'upload' && info.total > 0) textLabel = `正在上传 ${info.done}/${info.total}…`;
+      else if (info.phase === 'download' && info.total > 0) textLabel = `正在下载 ${info.done}/${info.total}…`;
+      else if (info.phase === 'cleanup') textLabel = '正在清理空文件夹…';
+      if (this.isActive()) this.showStatus(textLabel);
+      if (liveMobileNotice && (notify || (info.total > 0 && (info.phase === 'upload' || info.phase === 'download')))) {
+        if (!progressNotice) progressNotice = new Notice('WebDAV：' + textLabel, 0);
+        else progressNotice.setMessage('WebDAV：' + textLabel);
+      }
+    };
     try {
       this.showStatus('同步中');
+      if (liveMobileNotice && notify) progressNotice = new Notice('WebDAV：正在同步…', 0);
+      if (Platform.isMobile && typeof navigator !== 'undefined' && typeof navigator?.wakeLock?.request === 'function') {
+        wakeLock = await navigator.wakeLock.request('screen').catch(() => null);
+      }
       if (this.app.plugins?.enabledPlugins?.has('obsidian-sync-webdav')) throw new Error('请先停用旧版 WebDAV Sync，再运行版本同步。');
       const engine = this.getEngine();
       if (mode === 'resolve' && !this.editorMatches(file, await engine.local.read(file))) {
@@ -3140,26 +3524,55 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
       const r = mode === 'decide' ? await engine.confirm(file, {
         canTrash: (physical, hash) => this.canTrash(physical, hash),
         trash: (physical, hash) => this.trashConfirmed(physical, hash),
-      }) : mode === 'resolve' ? await engine.resolve(file) : await engine.sync({ full: ticket.full, dirty: ticket.dirty, deep: ticket.deep });
+      }) : mode === 'resolve' ? await engine.resolve(file) : await engine.sync({
+        full: ticket.full,
+        dirty: ticket.dirty,
+        deep: ticket.deep,
+        autoTrashDirectory: Platform.isMobile && this.settings.autoCleanEmptyDirectories
+          ? (dir, inspect) => this.autoTrashEmptyDirectory(dir, inspect)
+          : undefined,
+        onProgress: updateProgress,
+      });
       this.scheduler.complete(ticket, r);
+      this.pausedMidSync = false;
       if (r.stats) r.stats.pollIntervalMs = this.scheduler.pollIntervalMs;
       this.result = r;
       this.lastError = '';
       const waiting = confirmationCount(r);
       const message = waiting ? `有 ${waiting} 个文件等待确认` : r.deferred ? '有更改待下轮同步' : r.conflicts ? '有 ' + r.conflicts + ' 组冲突' : '已同步';
       if (!this.stopped) this.showStatus(message);
-      if (notify && !this.stopped) new Notice(message);
+      if (notify && !this.stopped) {
+        const toast = waiting === 0 && !r.deferred && !r.conflicts && r.emptyDirectories?.length
+          ? `${message}（另有 ${r.emptyDirectories.length} 个空文件夹可清理）`
+          : message;
+        new Notice(toast);
+      } else if (liveMobileNotice && !this.stopped && (r.uploaded + r.downloaded + r.deleted + (r.cleanedDirectories || 0) > 0)) {
+        new Notice(`WebDAV：已同步（↑${r.uploaded} ↓${r.downloaded} 删${r.deleted}）`, 2500);
+      }
       if (mode === 'decide' && !this.stopped) new Notice(`${r.trashedFiles ? `已将 ${r.trashedFiles} 个文件移入回收站；` : ''}已处理 ${r.appliedDecisions || 0} 个，跳过 ${(r.skippedDecisions || []).length} 个。跳过的条目可能已有内容、编辑器或同步状态变化。`, 10000);
       if (!this.stopped) this.updateConfirmations();
       return r;
     } catch (err) {
+      const message = String(err?.message || err);
+      const backgroundPaused = Platform.isMobile && !this.isActive() && /应用已暂停|返回 Obsidian 前台|同步已暂停/.test(message);
+      if (backgroundPaused) {
+        this.scheduler.suspend();
+        this.pausedMidSync = true;
+        if (!this.stopped) this.showStatus('待回到前台继续');
+        return;
+      }
       this.scheduler.fail(ticket);
       if (this.stopped) return;
-      const message = String(err.message || err);
       if (notify || this.lastError !== message) new Notice('WebDAV：' + message, 10000);
       this.lastError = message;
       this.showStatus('同步暂停');
-    } finally { this.busy = false; lock.delete(key); }
+    } finally {
+      progressNotice?.hide?.();
+      wakeLock?.release?.().catch?.(() => {});
+      this.drainingUntil = 0;
+      this.busy = false;
+      lock.delete(key);
+    }
   }
   onunload() {
     this.stopped = true;
@@ -3348,15 +3761,16 @@ const BASE_POLL = 60_000, MAX_POLL = 300_000, FULL_INTERVAL = 600_000;
 // Scheduling and dirty generations are separate from the sync engine. An event
 // arriving after begin() must remain queued even when it names the same file.
 class SyncScheduler {
-  constructor({ mobile, now = () => Date.now(), setTimeout, clearTimeout, run, enabled, active }) {
+  constructor({ mobile, debounceMs, now = () => Date.now(), setTimeout, clearTimeout, run, enabled, active }) {
     this.now = now; this.setTimeout = setTimeout; this.clearTimeout = clearTimeout;
     this.retryAt = null;
     this.run = run; this.enabled = enabled; this.active = active;
-    this.debounceMs = mobile ? 15_000 : 5_000;
+    this.debounceMs = Number.isFinite(debounceMs) ? debounceMs : (mobile ? 15_000 : 5_000);
     this.pollIntervalMs = BASE_POLL;
     this.dirty = new Map(); this.eventDirty = new Set(); this.deferredPaths = new Set();
     this.generation = 0; this.activity = 0;
     this.fullRequested = 1; this.fullCompleted = 0; this.lastFullAt = null;
+    this.hiddenAt = null;
     this.running = false; this.stopped = false;
   }
   allowed() { return !this.stopped && this.enabled() && this.active(); }
@@ -3378,8 +3792,23 @@ class SyncScheduler {
     if (this.pollTimer == null || this.pollDueAt > this.now() + BASE_POLL) this.armPoll();
     this.schedule();
   }
-  foreground() {
-    this.fullRequested++; this.activity++; this.resetPoll(); this.schedule(1000);
+  background() {
+    this.hiddenAt = this.now();
+    this.pause();
+  }
+  foreground({ fullThresholdMs = 300_000 } = {}) {
+    const shortBackground = this.hiddenAt !== null && this.lastFullAt !== null && this.retryAt === null &&
+      this.now() - this.hiddenAt < fullThresholdMs;
+    this.hiddenAt = null;
+    if (shortBackground) {
+      this.activity++; this.resetPoll(); this.schedule(500);
+    } else {
+      this.fullRequested++; this.activity++; this.resetPoll(); this.schedule(1000);
+    }
+  }
+  suspend() {
+    this.running = false;
+    this.pause();
   }
   schedule(delay = this.debounceMs) {
     this.clearTimeout(this.changeTimer); this.changeTimer = null;
@@ -3478,6 +3907,8 @@ class ShardedStore extends DavRemote {
   constructor(options, legacy) {
     super(options); this.folder=new URL(V2_NAMESPACE+'/',this.base); this.legacy=legacy;
     this.buckets=new Set(); this.bucketPromises=new Map();
+    this.bucketCache=new Map(); this.bucketMetadataReliable='unknown';
+    this.dirtyBuckets=new Set(); this.legacyEmptyVerified=false;
   }
   objectURL(id,suffix) {
     if (!/^[a-f0-9]{64}$/.test(id) || !['.json','.blob'].includes(suffix)) throw new Error('无效的对象标识。');
@@ -3492,6 +3923,7 @@ class ShardedStore extends DavRemote {
   async immutable(url,data,type,limit,verify) {
     const name=url.pathname.slice(this.folder.pathname.length).split('/')[0];
     if (!HEX.test(name)) throw new Error('无效的分目录对象路径。');
+    this.dirtyBuckets.add(name);
     if (!this.buckets.has(name)) {
       let creating=this.bucketPromises.get(name);
       if (!creating) {
@@ -3503,7 +3935,7 @@ class ShardedStore extends DavRemote {
     }
     return super.immutable(url,data,type,limit,verify);
   }
-  async inventory({ syncing = false } = {}) {
+  async inventory({ syncing = false, full = true } = {}) {
     const root=await this.propfind(this.folder,1);
     // Maintenance also calls inventory while these markers are being moved.
     // Apply the sync gate here only for ordinary polling, using this same listing.
@@ -3515,32 +3947,76 @@ class ShardedStore extends DavRemote {
       else if(!dir && ['format.json','migration.json','rollback.json'].includes(name)) continue;
       else throw new Error('分目录存储存在未知条目；已暂停。');
     }
-    const objects=new Map();
-    await parallel(buckets,async bucket=>{
+    const bucketSet=new Set(buckets);
+    for (const cached of this.bucketCache.keys()) {
+      if (!bucketSet.has(cached)) this.bucketCache.delete(cached);
+    }
+    const objects=new Map(), sizes=new Map(), toList=[];
+    const now=Date.now();
+    for (const bucket of buckets) {
+      const info=root.meta?.get(bucket);
+      const etag=info?.etag || '', lastModified=info?.lastModified || '';
+      const token=(etag || lastModified) ? etag+'|'+lastModified : null;
+      const cached=this.bucketCache.get(bucket);
+      const modifiedMs=lastModified ? Date.parse(lastModified) : NaN;
+      const tokenFreshEnough=etag !== '' || (Number.isFinite(modifiedMs) && now - modifiedMs >= 5000);
+      if (syncing && !full && this.bucketMetadataReliable !== 'unreliable' && !this.dirtyBuckets.has(bucket) &&
+          cached && token && cached.token === token && tokenFreshEnough) {
+        for (const [name, url] of cached.objects) {
+          if (objects.has(name)) throw new Error('分目录对象路径无效或重复。');
+          objects.set(name, url);
+        }
+        for (const [href, size] of cached.sizes) sizes.set(href, size);
+        this.buckets.add(bucket);
+      } else {
+        toList.push({ bucket, token });
+      }
+    }
+    await parallel(toList,async ({ bucket, token })=>{
       const listed=await this.propfind(new URL(bucket+'/',this.folder),1);
       if(listed.size>=10000) throw new Error('分目录清单达到 10000 项；请扩展分桶后继续。');
+      const bucketObjects=new Map(), bucketSizes=new Map();
       for(const [name,dir] of listed) {
         const m=HASH_NAME.exec(name);
-        if(dir || !m || m[1][0]!==bucket || objects.has(name)) throw new Error('分目录对象路径无效或重复。');
-        objects.set(name,new URL(bucket+'/'+name,this.folder));
+        if(dir || !m || m[1][0]!==bucket || objects.has(name) || bucketObjects.has(name)) throw new Error('分目录对象路径无效或重复。');
+        const url=new URL(bucket+'/'+name,this.folder);
+        objects.set(name,url);
+        bucketObjects.set(name,url);
+        const info=listed.meta?.get(name);
+        if(info && !info.collection && Number.isSafeInteger(info.size) && info.size>=0) {
+          sizes.set(url.href,info.size);
+          bucketSizes.set(url.href,info.size);
+        }
       }
+      const prev=this.bucketCache.get(bucket);
+      if(prev && prev.token && token) {
+        const changed=prev.objects.size!==bucketObjects.size || [...bucketObjects.keys()].some(k=>!prev.objects.has(k));
+        if(changed) {
+          if(token!==prev.token && this.bucketMetadataReliable==='unknown') this.bucketMetadataReliable='verified';
+          else if(token===prev.token) this.bucketMetadataReliable='unreliable';
+        }
+      }
+      this.bucketCache.set(bucket,{ token, objects: bucketObjects, sizes: bucketSizes });
+      this.dirtyBuckets.delete(bucket);
       this.buckets.add(bucket);
     });
-    this.rememberObjects([...objects.values()].map(url => url.href));
+    this.rememberObjects([...objects.values()].map(url => url.href), sizes);
     return objects;
   }
-  async listRevisions() {
+  async listRevisions({ full = true } = {}) {
     this.clearBlobPreflights();
-    const objects=await this.inventory({ syncing: true });
-    const leftovers=await this.legacy.propfind(this.legacy.folder,1,true);
-    if(leftovers && [...leftovers].some(([name,dir])=>name!==MARKER || dir)) {
-      throw new Error('旧目录仍有同步对象；请暂停旧客户端并完成迁移，避免遗漏旧端写入。');
+    await this._ensureRevisionCache();
+    const objects=await this.inventory({ syncing: true, full });
+    if (full || !this.legacyEmptyVerified) {
+      const leftovers=await this.legacy.propfind(this.legacy.folder,1,true);
+      if(leftovers && [...leftovers].some(([name,dir])=>name!==MARKER || dir)) {
+        throw new Error('旧目录仍有同步对象；请暂停旧客户端并完成迁移，避免遗漏旧端写入。');
+      }
+      this.legacyEmptyVerified=true;
     }
     const ids=[...objects.keys()].filter(n=>n.endsWith('.json')).map(n=>n.slice(0,-5));
     for(const id of this.revisions.keys()) if(!objects.has(id+'.json')) throw new Error('远端缺少以前确认的版本；已停止同步。');
-    await parallel(ids.filter(id=>!this.revisions.has(id)),async id=>{
-      this.revisions.set(id,checkedRevision(await this.read(objects.get(id+'.json'),REV_LIMIT),id));
-    });
+    await this._resolveMissingRevisions(ids,async id=>checkedRevision(await this.read(objects.get(id+'.json'),REV_LIMIT),id));
     const result=ids.map(id=>this.revisions.get(id));
     for(const rev of result) if(rev.blob!==null&&!objects.has(rev.blob+'.blob')) throw new Error('远端版本引用的附件缺失；已停止同步。');
     return result;
@@ -3550,7 +4026,22 @@ class ShardedStore extends DavRemote {
 class AdaptiveDavRemote {
   constructor(options) {
     this.options=options;this.legacy=new DavRemote(options);this.sharded=new ShardedStore(options,this.legacy);
+    this.sharded.cachedRevisions=this.legacy.cachedRevisions;
     this.selected=null;
+  }
+  attachRevisionCache(store) {
+    this.legacy.attachRevisionCache(store);
+    this.sharded.attachRevisionCache(store);
+  }
+  async flushRevisionCache() {
+    if (!this.legacy.revisionCacheDirty && !this.sharded.revisionCacheDirty) return;
+    const store = this.legacy.revisionCacheStore || this.sharded.revisionCacheStore;
+    if (!store) return;
+    try {
+      await store.saveRevisionCache([...this.legacy.cachedRevisions.values()]);
+      this.legacy.revisionCacheDirty = false;
+      this.sharded.revisionCacheDirty = false;
+    } catch {}
   }
   setStats(stats) {
     for (const remote of [this.legacy, this.sharded]) {
@@ -3572,7 +4063,7 @@ class AdaptiveDavRemote {
     this.selected=this.legacy;return this.selected;
   }
   probe() {return this.legacy.probe();}
-  async listRevisions() {
+  async listRevisions(options = {}) {
     this.clearBlobPreflights();
     try {
       // A v1 selection must still notice another device beginning migration.
@@ -3580,10 +4071,13 @@ class AdaptiveDavRemote {
       if (this.selected === this.legacy && await this.legacy.propfind(this.sharded.folder,0,true) !== null) {
         this.selected = null;
       }
-      return await (await this.select()).listRevisions();
+      return await (await this.select()).listRevisions(options);
     } catch (error) {
       this.selected = null;
       this.sharded.created = false;
+      this.sharded.bucketCache.clear();
+      this.sharded.dirtyBuckets.clear();
+      this.sharded.legacyEmptyVerified = false;
       throw error;
     }
   }

@@ -4,6 +4,7 @@ const fsp = fs.promises;
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { directoryRecord, forgetDirectory } = require('./directories');
+const { validateRevision } = require('./protocol');
 
 const hash = (bytes, stats) => {
   if (stats) stats.hashBytes += typeof bytes === 'string' ? Buffer.byteLength(bytes) : bytes.byteLength;
@@ -74,7 +75,9 @@ class DiskState {
   constructor(directory, url, user) {
     // Bind sync ancestry to both the collection and the account.
     const key = hash(JSON.stringify([new URL(url).href.replace(/\/+$/, ''), user]));
+    this.key = key;
     this.file = path.join(directory, 'state-' + key + '.json');
+    this.revisionCacheFile = path.join(directory, 'rev-cache-' + key + '.ndjson');
     this.pendingFile = path.join(directory, 'pending-' + key + '.json');
     this.receiptDirectory = path.join(directory, 'completed-' + key);
     this.receiptSequence = undefined;
@@ -86,6 +89,22 @@ class DiskState {
     return data === null ? null : JSON.parse(data.toString('utf8'));
   }
   async save(value) { atomicWrite(this.file, JSON.stringify(value)); }
+  async loadRevisionCache() {
+    try {
+      const data = readBytes(this.revisionCacheFile);
+      if (data === null) return [];
+      const rows = [];
+      for (const line of data.toString('utf8').split('\n')) {
+        if (!line) continue;
+        try { rows.push(validateRevision(JSON.parse(line))); } catch {}
+      }
+      return rows;
+    } catch { return []; }
+  }
+  async saveRevisionCache(revisions) {
+    const content = revisions.map(rev => JSON.stringify(rev)).join('\n') + (revisions.length ? '\n' : '');
+    atomicWrite(this.revisionCacheFile, content);
+  }
   async loadPending() {
     const data = readBytes(this.pendingFile);
     if (data === null) return null;

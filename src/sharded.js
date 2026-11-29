@@ -34,6 +34,8 @@ class ShardedStore extends DavRemote {
   constructor(options, legacy) {
     super(options); this.folder=new URL(V2_NAMESPACE+'/',this.base); this.legacy=legacy;
     this.buckets=new Set(); this.bucketPromises=new Map();
+    this.bucketCache=new Map(); this.bucketMetadataReliable='unknown';
+    this.dirtyBuckets=new Set(); this.legacyEmptyVerified=false;
   }
   objectURL(id,suffix) {
     if (!/^[a-f0-9]{64}$/.test(id) || !['.json','.blob'].includes(suffix)) throw new Error('无效的对象标识。');
@@ -48,6 +50,7 @@ class ShardedStore extends DavRemote {
   async immutable(url,data,type,limit,verify) {
     const name=url.pathname.slice(this.folder.pathname.length).split('/')[0];
     if (!HEX.test(name)) throw new Error('无效的分目录对象路径。');
+    this.dirtyBuckets.add(name);
     if (!this.buckets.has(name)) {
       let creating=this.bucketPromises.get(name);
       if (!creating) {
@@ -59,7 +62,7 @@ class ShardedStore extends DavRemote {
     }
     return super.immutable(url,data,type,limit,verify);
   }
-  async inventory({ syncing = false } = {}) {
+  async inventory({ syncing = false, full = true } = {}) {
     const root=await this.propfind(this.folder,1);
     // Maintenance also calls inventory while these markers are being moved.
     // Apply the sync gate here only for ordinary polling, using this same listing.
@@ -71,32 +74,76 @@ class ShardedStore extends DavRemote {
       else if(!dir && ['format.json','migration.json','rollback.json'].includes(name)) continue;
       else throw new Error('分目录存储存在未知条目；已暂停。');
     }
-    const objects=new Map();
-    await parallel(buckets,async bucket=>{
+    const bucketSet=new Set(buckets);
+    for (const cached of this.bucketCache.keys()) {
+      if (!bucketSet.has(cached)) this.bucketCache.delete(cached);
+    }
+    const objects=new Map(), sizes=new Map(), toList=[];
+    const now=Date.now();
+    for (const bucket of buckets) {
+      const info=root.meta?.get(bucket);
+      const etag=info?.etag || '', lastModified=info?.lastModified || '';
+      const token=(etag || lastModified) ? etag+'|'+lastModified : null;
+      const cached=this.bucketCache.get(bucket);
+      const modifiedMs=lastModified ? Date.parse(lastModified) : NaN;
+      const tokenFreshEnough=etag !== '' || (Number.isFinite(modifiedMs) && now - modifiedMs >= 5000);
+      if (syncing && !full && this.bucketMetadataReliable !== 'unreliable' && !this.dirtyBuckets.has(bucket) &&
+          cached && token && cached.token === token && tokenFreshEnough) {
+        for (const [name, url] of cached.objects) {
+          if (objects.has(name)) throw new Error('分目录对象路径无效或重复。');
+          objects.set(name, url);
+        }
+        for (const [href, size] of cached.sizes) sizes.set(href, size);
+        this.buckets.add(bucket);
+      } else {
+        toList.push({ bucket, token });
+      }
+    }
+    await parallel(toList,async ({ bucket, token })=>{
       const listed=await this.propfind(new URL(bucket+'/',this.folder),1);
       if(listed.size>=10000) throw new Error('分目录清单达到 10000 项；请扩展分桶后继续。');
+      const bucketObjects=new Map(), bucketSizes=new Map();
       for(const [name,dir] of listed) {
         const m=HASH_NAME.exec(name);
-        if(dir || !m || m[1][0]!==bucket || objects.has(name)) throw new Error('分目录对象路径无效或重复。');
-        objects.set(name,new URL(bucket+'/'+name,this.folder));
+        if(dir || !m || m[1][0]!==bucket || objects.has(name) || bucketObjects.has(name)) throw new Error('分目录对象路径无效或重复。');
+        const url=new URL(bucket+'/'+name,this.folder);
+        objects.set(name,url);
+        bucketObjects.set(name,url);
+        const info=listed.meta?.get(name);
+        if(info && !info.collection && Number.isSafeInteger(info.size) && info.size>=0) {
+          sizes.set(url.href,info.size);
+          bucketSizes.set(url.href,info.size);
+        }
       }
+      const prev=this.bucketCache.get(bucket);
+      if(prev && prev.token && token) {
+        const changed=prev.objects.size!==bucketObjects.size || [...bucketObjects.keys()].some(k=>!prev.objects.has(k));
+        if(changed) {
+          if(token!==prev.token && this.bucketMetadataReliable==='unknown') this.bucketMetadataReliable='verified';
+          else if(token===prev.token) this.bucketMetadataReliable='unreliable';
+        }
+      }
+      this.bucketCache.set(bucket,{ token, objects: bucketObjects, sizes: bucketSizes });
+      this.dirtyBuckets.delete(bucket);
       this.buckets.add(bucket);
     });
-    this.rememberObjects([...objects.values()].map(url => url.href));
+    this.rememberObjects([...objects.values()].map(url => url.href), sizes);
     return objects;
   }
-  async listRevisions() {
+  async listRevisions({ full = true } = {}) {
     this.clearBlobPreflights();
-    const objects=await this.inventory({ syncing: true });
-    const leftovers=await this.legacy.propfind(this.legacy.folder,1,true);
-    if(leftovers && [...leftovers].some(([name,dir])=>name!==MARKER || dir)) {
-      throw new Error('旧目录仍有同步对象；请暂停旧客户端并完成迁移，避免遗漏旧端写入。');
+    await this._ensureRevisionCache();
+    const objects=await this.inventory({ syncing: true, full });
+    if (full || !this.legacyEmptyVerified) {
+      const leftovers=await this.legacy.propfind(this.legacy.folder,1,true);
+      if(leftovers && [...leftovers].some(([name,dir])=>name!==MARKER || dir)) {
+        throw new Error('旧目录仍有同步对象；请暂停旧客户端并完成迁移，避免遗漏旧端写入。');
+      }
+      this.legacyEmptyVerified=true;
     }
     const ids=[...objects.keys()].filter(n=>n.endsWith('.json')).map(n=>n.slice(0,-5));
     for(const id of this.revisions.keys()) if(!objects.has(id+'.json')) throw new Error('远端缺少以前确认的版本；已停止同步。');
-    await parallel(ids.filter(id=>!this.revisions.has(id)),async id=>{
-      this.revisions.set(id,checkedRevision(await this.read(objects.get(id+'.json'),REV_LIMIT),id));
-    });
+    await this._resolveMissingRevisions(ids,async id=>checkedRevision(await this.read(objects.get(id+'.json'),REV_LIMIT),id));
     const result=ids.map(id=>this.revisions.get(id));
     for(const rev of result) if(rev.blob!==null&&!objects.has(rev.blob+'.blob')) throw new Error('远端版本引用的附件缺失；已停止同步。');
     return result;
@@ -106,7 +153,22 @@ class ShardedStore extends DavRemote {
 class AdaptiveDavRemote {
   constructor(options) {
     this.options=options;this.legacy=new DavRemote(options);this.sharded=new ShardedStore(options,this.legacy);
+    this.sharded.cachedRevisions=this.legacy.cachedRevisions;
     this.selected=null;
+  }
+  attachRevisionCache(store) {
+    this.legacy.attachRevisionCache(store);
+    this.sharded.attachRevisionCache(store);
+  }
+  async flushRevisionCache() {
+    if (!this.legacy.revisionCacheDirty && !this.sharded.revisionCacheDirty) return;
+    const store = this.legacy.revisionCacheStore || this.sharded.revisionCacheStore;
+    if (!store) return;
+    try {
+      await store.saveRevisionCache([...this.legacy.cachedRevisions.values()]);
+      this.legacy.revisionCacheDirty = false;
+      this.sharded.revisionCacheDirty = false;
+    } catch {}
   }
   setStats(stats) {
     for (const remote of [this.legacy, this.sharded]) {
@@ -128,7 +190,7 @@ class AdaptiveDavRemote {
     this.selected=this.legacy;return this.selected;
   }
   probe() {return this.legacy.probe();}
-  async listRevisions() {
+  async listRevisions(options = {}) {
     this.clearBlobPreflights();
     try {
       // A v1 selection must still notice another device beginning migration.
@@ -136,10 +198,13 @@ class AdaptiveDavRemote {
       if (this.selected === this.legacy && await this.legacy.propfind(this.sharded.folder,0,true) !== null) {
         this.selected = null;
       }
-      return await (await this.select()).listRevisions();
+      return await (await this.select()).listRevisions(options);
     } catch (error) {
       this.selected = null;
       this.sharded.created = false;
+      this.sharded.bucketCache.clear();
+      this.sharded.dirtyBuckets.clear();
+      this.sharded.legacyEmptyVerified = false;
       throw error;
     }
   }

@@ -1,6 +1,8 @@
 'use strict';
 const { directoryRecord } = require('./directories');
 const { bytes, text, arrayBuffer, digest, sha256, randomUUID } = require('./bytes');
+const { validateRevision } = require('./protocol');
+const { parallel } = require('./sharded');
 
 // Native requestUrl buffers responses; keep mobile files below a conservative cap.
 const MOBILE_LIMIT = 128 * 1024 * 1024;
@@ -52,7 +54,6 @@ function mobileRequest(requestUrl, active = () => true) {
     }
     const response = await send({ url: url.href, method, headers: nativeHeaders,
       ...(body === undefined ? {} : { body: arrayBuffer(body) }), throw: false });
-    if (!active()) throw mobileError('MOBILE_PAUSED');
     if (!(response.arrayBuffer instanceof ArrayBuffer)) throw mobileError('MOBILE_TOO_LARGE');
     if (response.status === 200 && expectedLength !== null && response.arrayBuffer.byteLength !== expectedLength) throw mobileError('MOBILE_RANGE_INVALID');
     if (response.arrayBuffer.byteLength > Math.min(limit, MOBILE_LIMIT)) throw mobileError('MOBILE_TOO_LARGE');
@@ -99,11 +100,12 @@ class AdapterIO {
     try { await this.adapter.copy(from, to); return true; }
     catch (err) { if (await this.adapter.exists(to)) return false; throw err; }
   }
-  async writeFresh(path, value) {
+  async writeFresh(path, value, knownHash = null) {
     const b = bytes(value);
     if (await this.adapter.exists(path)) throw new Error('暂存路径已经存在。');
     await this.adapter.writeBinary(path, arrayBuffer(b));
-    if (await this.hashOf(await AdapterIO.prototype.read.call(this, path)) !== await this.hashOf(b)) throw new Error('本地暂存写入校验失败。');
+    const expected = knownHash || await this.hashOf(b);
+    if (await this.hashOf(await AdapterIO.prototype.read.call(this, path)) !== expected) throw new Error('本地暂存写入校验失败。');
   }
 }
 
@@ -124,20 +126,32 @@ class MobileState extends AdapterIO {
     super(adapter);
     this.directory = directory + '/mobile-state-' + digest(JSON.stringify([new URL(url).href.replace(/\/+$/, ''), user]));
     this.pendingFile = this.directory + '/pending.json';
+    this.revisionCacheFile = this.directory + '/rev-cache.ndjson';
     this.latest = undefined;
+    this.cachedSlots = new Map();
     this.receiptSequence = undefined;
     this.receiptFloor = 0;
   }
   async snapshots() {
     const valid = []; let present = 0;
     for (const slot of [0,1]) {
-      const b = await this.read(this.directory + '/state-' + slot + '.json');
-      if (b === null) continue;
+      const file = this.directory + '/state-' + slot + '.json';
+      const st = await this.adapter.stat(file);
+      if (!st) { this.cachedSlots.delete(slot); continue; }
       present++;
+      const cached = this.cachedSlots.get(slot);
+      if (cached && Number.isFinite(st.mtime) && st.mtime === cached.mtime && st.size === cached.size && Date.now() - st.mtime >= 2000) {
+        valid.push(cached.entry);
+        continue;
+      }
+      const b = await super.read(file, MOBILE_LIMIT, st);
+      if (b === null) { this.cachedSlots.delete(slot); continue; }
       try {
         const row = JSON.parse(text(b));
         if (Number.isSafeInteger(row.sequence) && row.sequence > 0 && typeof row.payload === 'string' && await this.hashOf(row.payload) === row.hash) {
-          valid.push({ ...row, slot, state: JSON.parse(row.payload) });
+          const entry = { ...row, slot, state: JSON.parse(row.payload) };
+          if (Number.isFinite(st.mtime)) this.cachedSlots.set(slot, { mtime: st.mtime, size: st.size, entry });
+          valid.push(entry);
         }
       } catch { /* Validation below stops on corruption of a committed slot. */ }
     }
@@ -147,27 +161,54 @@ class MobileState extends AdapterIO {
   async load() {
     const latest = (await this.snapshots())[0];
     this.latest = latest ? { slot: latest.slot, sequence: latest.sequence } : null;
-    return latest?.state ?? null;
+    return latest ? structuredClone(latest.state) : null;
   }
   async save(value) {
     await this.mkdir(this.directory);
     if (this.latest === undefined) await this.load();
     const latest = this.latest;
     const slot = latest ? 1 - latest.slot : 0;
+    const sequence = (latest?.sequence || 0) + 1;
     const payload = JSON.stringify(value);
-    const encoded = JSON.stringify({ sequence: (latest?.sequence || 0) + 1, payload, hash: await this.hashOf(payload) });
+    const payloadHash = await this.hashOf(payload);
+    const encoded = JSON.stringify({ sequence, payload, hash: payloadHash });
     const target = this.directory + '/state-' + slot + '.json';
     const tmp = this.directory + '/writing-' + randomUUID();
     try {
       await this.writeFresh(tmp, encoded);
       if (await this.adapter.exists(target)) await this.adapter.remove(target);
       await this.adapter.rename(tmp, target);
-      this.latest = { slot, sequence: (latest?.sequence || 0) + 1 };
+      this.latest = { slot, sequence };
+      const st = await this.adapter.stat(target);
+      if (st && Number.isFinite(st.mtime)) {
+        this.cachedSlots.set(slot, { mtime: st.mtime, size: st.size, entry: { sequence, payload, hash: payloadHash, slot, state: structuredClone(value) } });
+      } else this.cachedSlots.delete(slot);
     } catch (err) {
       // A failed rename may have completed before its response was lost.
       this.latest = undefined;
+      this.cachedSlots.clear();
       throw err;
     }
+  }
+  async loadRevisionCache() {
+    try {
+      const data = await this.read(this.revisionCacheFile);
+      if (data === null) return [];
+      const rows = [];
+      for (const line of text(data).split('\n')) {
+        if (!line) continue;
+        try { rows.push(validateRevision(JSON.parse(line))); } catch {}
+      }
+      return rows;
+    } catch { return []; }
+  }
+  async saveRevisionCache(revisions) {
+    await this.mkdir(this.directory);
+    const payload = revisions.map(rev => JSON.stringify(rev)).join('\n') + (revisions.length ? '\n' : '');
+    const tmp = this.directory + '/rev-cache-writing-' + randomUUID();
+    await this.adapter.writeBinary(tmp, arrayBuffer(payload));
+    if (await this.adapter.exists(this.revisionCacheFile)) await this.adapter.remove(this.revisionCacheFile);
+    await this.adapter.rename(tmp, this.revisionCacheFile);
   }
   async loadPending() {
     const data = await this.read(this.pendingFile);
@@ -295,6 +336,7 @@ class MobileVault extends AdapterIO {
     this.cacheFile = this.privateDir + '/mobile-hash-cache.json';
     this.hashCache = new Map();
     this.statHints = new Map();
+    this.readStamps = new Map();
     this.cacheWarm = new Set();
     this.cacheLoaded = false;
     this.cacheDirty = false;
@@ -309,7 +351,14 @@ class MobileVault extends AdapterIO {
     return name;
   }
   checkActive() { if (!this.active()) throw new Error('同步已暂停；请返回 Obsidian 前台。'); }
-  async read(name, limit = MOBILE_LIMIT) { this.checkActive(); return super.read(this.path(name), Math.min(MOBILE_LIMIT, limit)); }
+  async read(name, limit = MOBILE_LIMIT) {
+    this.checkActive();
+    const safe = this.path(name);
+    const stat = await this.adapter.stat(safe);
+    const value = await super.read(safe, Math.min(MOBILE_LIMIT, limit), stat);
+    this.readStamps.set(safe, stat && value ? { mtime: stat.mtime, size: stat.size, length: value.length } : null);
+    return value;
+  }
   async size(name) {
     this.checkActive(); this.path(name);
     const stat = this.statHints.has(name) ? this.statHints.get(name) : await this.adapter.stat(name);
@@ -321,6 +370,7 @@ class MobileVault extends AdapterIO {
   }
   beginRound({ deep = false } = {}) {
     this.statHints.clear();
+    this.readStamps.clear();
     this.deep = deep;
     this.directoryCleanupBlocked = false;
   }
@@ -346,6 +396,24 @@ class MobileVault extends AdapterIO {
     if (this.hashCache.delete(name)) this.cacheDirty = true;
     this.statHints.delete(name);
     this.cacheWarm.add(name);
+  }
+  async recordHash(name, hash, size) {
+    this.path(name); await this.loadCache();
+    this.cacheWarm.delete(name);
+    const before = this.readStamps.get(name);
+    this.readStamps.delete(name);
+    const after = await this.adapter.stat(name);
+    if (before && after && after.type === 'file' && Number.isFinite(before.mtime) &&
+        after.mtime === before.mtime && after.size === before.size && before.size === size && before.length === size) {
+      const cached = this.hashCache.get(name);
+      if (!cached || cached.mtime !== after.mtime || cached.size !== after.size || cached.hash !== hash) {
+        this.hashCache.set(name, { mtime: after.mtime, size: after.size, hash });
+        this.cacheDirty = true;
+      }
+      this.statHints.set(name, after);
+    } else {
+      this.invalidate(name);
+    }
   }
   async hash(name) {
     this.checkActive(); this.path(name); await this.loadCache();
@@ -394,23 +462,32 @@ class MobileVault extends AdapterIO {
     const visit = async dir => {
       const listed = await this.adapter.list(dir);
       const record = directoryRecord(); directories.set(dir, record);
-      for (const p of [...listed.files, ...listed.folders]) {
+      for (const p of listed.folders) {
+        if ((dir ? !p.startsWith(dir + '/') : p.startsWith('/')) || p.slice(dir ? dir.length + 1 : 0).includes('/')) throw new Error('本地目录清单无效。');
+        if (p.split('/').some(v => v.startsWith('.')) || p.split('/')[0].toLowerCase() === this.configDir.toLowerCase()) { record.blocked = true; continue; }
+        this.path(p);
+        record.folders.add(p);
+        await visit(p);
+      }
+      for (const p of listed.files) {
         // Validate adapter output rather than accidentally scanning beyond the vault.
         if ((dir ? !p.startsWith(dir + '/') : p.startsWith('/')) || p.slice(dir ? dir.length + 1 : 0).includes('/')) throw new Error('本地目录清单无效。');
         if (p.split('/').some(v => v.startsWith('.')) || p.split('/')[0].toLowerCase() === this.configDir.toLowerCase()) { record.blocked = true; continue; }
         this.path(p);
-        if (listed.folders.includes(p)) { record.folders.add(p); await visit(p); }
-        else {
-          record.files.add(p);
-          const st = await this.adapter.stat(p);
-          if (!st || st.type !== 'file') throw new Error('扫描期间文件发生变化，请重试。');
-          if (st.size > MOBILE_LIMIT) throw new Error('手机单个文件上限为 128 MiB：' + p);
-          this.statHints.set(p, st);
-          files.push(p);
-        }
+        record.files.add(p);
+        files.push(p);
       }
     };
-    await visit(''); this.directorySnapshot = directories; return files;
+    await visit('');
+    await parallel(files, async p => {
+      this.checkActive();
+      const st = await this.adapter.stat(p);
+      if (!st || st.type !== 'file') throw new Error('扫描期间文件发生变化，请重试。');
+      if (st.size > MOBILE_LIMIT) throw new Error('手机单个文件上限为 128 MiB：' + p);
+      this.statHints.set(p, st);
+    }, 16);
+    this.directorySnapshot = directories;
+    return files;
   }
   async pruneEmptyDirectories(directories) {
     const ordered = [...new Set(directories)];
@@ -469,11 +546,15 @@ class MobileVault extends AdapterIO {
       if ((await this.adapter.stat(name))?.type !== 'folder') return false;
       const record = directoryRecord(); records.set(name, record);
       const listed = await this.adapter.list(name);
-      for (const p of [...listed.files, ...listed.folders]) {
+      for (const p of listed.folders) {
         if (!p.startsWith(name + '/') || p.slice(name.length + 1).includes('/')) throw new Error('本地目录清单无效。');
         if (p.split('/').some(v => v.startsWith('.'))) { record.blocked = true; continue; }
-        if (listed.folders.includes(p)) { record.folders.add(p); if (!await visit(p)) record.blocked = true; }
-        else record.files.add(p);
+        record.folders.add(p); if (!await visit(p)) record.blocked = true;
+      }
+      for (const p of listed.files) {
+        if (!p.startsWith(name + '/') || p.slice(name.length + 1).includes('/')) throw new Error('本地目录清单无效。');
+        if (p.split('/').some(v => v.startsWith('.'))) { record.blocked = true; continue; }
+        record.files.add(p);
       }
       return true;
     };
@@ -550,11 +631,12 @@ class MobileVault extends AdapterIO {
     if (next !== null && bytes(next).length > MOBILE_LIMIT) throw new Error('手机单个文件上限为 128 MiB。');
     const before = await this.read(name);
     if (await this.hashOf(before) !== expected || !this.guard(name, before)) return false;
-    if (await this.hashOf(next) === expected) return true;
+    const nextHash = await this.hashOf(next);
+    if (nextHash === expected) return true;
     await this.mkdir(this.privateDir);
     await this.adapter.mkdir(this.transaction);
-    if (next !== null) await this.writeFresh(this.transaction + '/next', next);
-    await this.writeFresh(this.transaction + '/intent.json', JSON.stringify({ name, expected, next: await this.hashOf(next) }));
+    if (next !== null) await this.writeFresh(this.transaction + '/next', next, nextHash);
+    await this.writeFresh(this.transaction + '/intent.json', JSON.stringify({ name, expected, next: nextHash }));
     this.checkActive();
     const checked = await this.read(name);
     if (await this.hashOf(checked) !== expected || !this.guard(name, checked)) { await this.finish(); return false; }

@@ -4,15 +4,16 @@ const BASE_POLL = 60_000, MAX_POLL = 300_000, FULL_INTERVAL = 600_000;
 // Scheduling and dirty generations are separate from the sync engine. An event
 // arriving after begin() must remain queued even when it names the same file.
 class SyncScheduler {
-  constructor({ mobile, now = () => Date.now(), setTimeout, clearTimeout, run, enabled, active }) {
+  constructor({ mobile, debounceMs, now = () => Date.now(), setTimeout, clearTimeout, run, enabled, active }) {
     this.now = now; this.setTimeout = setTimeout; this.clearTimeout = clearTimeout;
     this.retryAt = null;
     this.run = run; this.enabled = enabled; this.active = active;
-    this.debounceMs = mobile ? 15_000 : 5_000;
+    this.debounceMs = Number.isFinite(debounceMs) ? debounceMs : (mobile ? 15_000 : 5_000);
     this.pollIntervalMs = BASE_POLL;
     this.dirty = new Map(); this.eventDirty = new Set(); this.deferredPaths = new Set();
     this.generation = 0; this.activity = 0;
     this.fullRequested = 1; this.fullCompleted = 0; this.lastFullAt = null;
+    this.hiddenAt = null;
     this.running = false; this.stopped = false;
   }
   allowed() { return !this.stopped && this.enabled() && this.active(); }
@@ -34,8 +35,23 @@ class SyncScheduler {
     if (this.pollTimer == null || this.pollDueAt > this.now() + BASE_POLL) this.armPoll();
     this.schedule();
   }
-  foreground() {
-    this.fullRequested++; this.activity++; this.resetPoll(); this.schedule(1000);
+  background() {
+    this.hiddenAt = this.now();
+    this.pause();
+  }
+  foreground({ fullThresholdMs = 300_000 } = {}) {
+    const shortBackground = this.hiddenAt !== null && this.lastFullAt !== null && this.retryAt === null &&
+      this.now() - this.hiddenAt < fullThresholdMs;
+    this.hiddenAt = null;
+    if (shortBackground) {
+      this.activity++; this.resetPoll(); this.schedule(500);
+    } else {
+      this.fullRequested++; this.activity++; this.resetPoll(); this.schedule(1000);
+    }
+  }
+  suspend() {
+    this.running = false;
+    this.pause();
   }
   schedule(delay = this.debounceMs) {
     this.clearTimeout(this.changeTimer); this.changeTimer = null;

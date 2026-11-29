@@ -4,7 +4,7 @@ const { indexRevisions, isConflictPath, makeRevision, project, safePath, validat
 
 const { base64, fromBase64, sha256, randomUUID } = require('./bytes');
 const { parallel } = require('./sharded');
-const { parentDirectory, underDirectory, forgetDirectory, residualDirectories } = require('./directories');
+const { parentDirectory, underDirectory, directoryRecord, forgetDirectory, residualDirectories } = require('./directories');
 
 const hashOf = async bytes => bytes === null ? null : sha256(bytes);
 const sameIds = (a, b) => a.length === b.length && a.every((id, i) => id === b[i]);
@@ -70,6 +70,11 @@ class SyncEngine {
     this.staleCopies = new Map();
     this.retainedDirectories = retainedDirectories;
     this.emptyDirectories = [];
+    if (typeof this.remote.attachRevisionCache === 'function' &&
+        typeof this.state.loadRevisionCache === 'function' &&
+        typeof this.state.saveRevisionCache === 'function') {
+      this.remote.attachRevisionCache(this.state);
+    }
   }
 
   sync(options = {}) { return this._enqueue(() => this._run(undefined, options)); }
@@ -264,14 +269,18 @@ class SyncEngine {
       receiptSupported, receiptSequence, completedOperations: new Set(), receiptsNeedCleanup: false,
       cleanupPaths: new Set(), appliedDeletions: new Set() };
     s.savedSnapshot = disk === null ? null : JSON.stringify(this._snapshot(s));
-    for (const r of await this.remote.listRevisions()) {
+    for (const r of await this.remote.listRevisions({ full: this.full })) {
       validateRevision(r);
       s.revs.set(r.id, r);
     }
     for (const id of s.known) {
       if (!s.revs.has(id)) throw new Error('Remote history is incomplete: previously seen revision missing: ' + id);
     }
-    project(s.revs.values());
+    const initialSnapshot = snapshot(s.revs);
+    s.initialSnapshot = initialSnapshot;
+    s.initialRevsCount = s.revs.size;
+    s.revsByPath = new Map();
+    for (const [path, history] of initialSnapshot.byPath) s.revsByPath.set(path, [...history]);
     for (const [physical, binding] of s.files) {
       checkPhysical(physical);
       safePath(binding.path);
@@ -357,19 +366,25 @@ class SyncEngine {
     return this.observed.get(physical);
   }
 
-  async _ackPush(s, result) {
+  async _ackPush(s, result, { recovering = false } = {}) {
     const { rev, physical, bytes, staged } = s.pending;
     validateRevision(rev);
     checkPhysical(physical);
+    let data = null;
     if (rev.blob !== null) {
       if (!staged && typeof bytes !== 'string') throw new Error('Missing staged content for ' + physical);
-      const data = staged ? await this.state.readStaged(rev.blob) : fromBase64(bytes);
+      data = staged ? await this.state.readStaged(rev.blob) : fromBase64(bytes);
       if (!data || data.byteLength > MAX_BYTES) throw new Error('Missing or oversized staged content for ' + physical);
       if (await this._hash(data) !== rev.blob) throw new Error('Staged content checksum mismatch: ' + physical);
       await this.remote.putBlob(rev.blob, data);
     }
     // A retry always publishes the exact same document and identifier.
     await this.remote.putRevision(rev);
+    if (!s.revs.has(rev.id) && s.revsByPath) {
+      let list = s.revsByPath.get(rev.path);
+      if (!list) { list = []; s.revsByPath.set(rev.path, list); }
+      list.push(rev);
+    }
     s.revs.set(rev.id, rev);
     if (!s.known.has(rev.id)) { s.known.add(rev.id); s.changed = true; }
     this._bind(s, physical, rev.blob === null ? null : { path: rev.path, blob: rev.blob, parents: [rev.id] });
@@ -378,7 +393,9 @@ class SyncEngine {
     await this._completeOperation(s, rev.blob === null ? null : { path: rev.path, blob: rev.blob, parents: [rev.id] }, absent, [rev.id]);
     await this._finishPending(s);
     if (staged) await this.state.clearStaged(rev.blob);
-    this.local.invalidate?.(physical); // Refresh the persistent hint from the saved file at flush.
+    if (recovering) this.local.invalidate?.(physical);
+    else if (rev.blob !== null && data && this.local.recordHash) await this.local.recordHash(physical, rev.blob, data.byteLength);
+    else this.local.invalidate?.(physical);
     result.uploaded++;
     await this._checkpointProgress(s);
   }
@@ -387,7 +404,8 @@ class SyncEngine {
     checkSize(data, physical);
     const rev = makeRevision({ path, parents, blob: await this._hash(data), device: this.device });
     // Check that a new conflict, including its generated filename, is representable before publication.
-    project([...s.revs.values()].filter(r => r.path === path).concat(rev));
+    const pathRevs = s.revsByPath?.get(path) || [...s.revs.values()].filter(r => r.path === path);
+    project(pathRevs.concat(rev));
     if (s.reviewed.delete(path)) s.changed = true;
     s.pending = { kind: 'push', physical, rev };
     if (data !== null && this.state.stageBlob && this.state.readStaged && this.state.clearStaged) {
@@ -413,7 +431,7 @@ class SyncEngine {
       this.local.invalidate?.(physical);
       return;
     }
-    if (s.pending.kind === 'push') return this._ackPush(s, result);
+    if (s.pending.kind === 'push') return this._ackPush(s, result, { recovering: true });
     if (s.pending.kind !== 'apply') throw new Error('Unknown sync journal entry');
     const { physical, next } = s.pending;
     checkPhysical(physical);
@@ -658,6 +676,7 @@ class SyncEngine {
     if (!this.full) for (const [physical, entry] of this.staleCopies) {
       if (!sameIds(entry.tips, before.tips.get(physical) || [])) changed.add(physical);
     }
+    if (this.full) this.onProgress?.({ phase: 'scan' });
     const listed = this.full ? await this.local.list() : [...changed];
     const paths = new Set(this.full ? [...listed, ...s.files.keys()] : listed);
     const sizes = new Map();
@@ -689,7 +708,7 @@ class SyncEngine {
     for (const physical of paths) {
       this.nextStaleCopies.delete(physical);
       const base = s.files.get(physical);
-      if (base && this.local.hash && await this._observedHash(physical) === base.blob) continue;
+      if (base && this.local.hash && (this.full || !this.dirty.has(physical)) && await this._observedHash(physical) === base.blob) continue;
       // Only history-bearing, unbound paths need this classification. Ordinary
       // initial uploads keep the original read path and accounting unchanged.
       if (!base && !isConflictPath(physical) && !s.absent.has(physical) && before.byPath.has(physical)) {
@@ -699,6 +718,8 @@ class SyncEngine {
       const size = await sizeOf(physical);
       candidates.push({ physical, base, size: size === undefined ? MAX_BYTES : size === null ? 0 : size });
     }
+    let uploadDone = 0;
+    const uploadTotal = candidates.length;
     for (const batch of this._batches(candidates)) {
       try {
         await parallel(batch, async row => {
@@ -739,7 +760,11 @@ class SyncEngine {
           this.local.checkActive?.();
           await this._push(s, row.physical, row.path, row.parents, row.data, result);
           row.data = null;
+          uploadDone++;
+          this.onProgress?.({ phase: 'upload', done: uploadDone, total: uploadTotal });
         }
+        uploadDone = Math.min(uploadTotal, uploadDone + (batch.length - pushes.length));
+        if (pushes.length) this.onProgress?.({ phase: 'upload', done: uploadDone, total: uploadTotal });
       } finally {
         for (const row of batch) row.data = null;
       }
@@ -778,6 +803,8 @@ class SyncEngine {
       if (size !== null && (!Number.isSafeInteger(size) || size < 0 || size > MAX_BYTES)) throw new Error('Invalid remote blob size');
       row.size = size === null ? MAX_BYTES : size;
     }, this.concurrency);
+    let downloadDone = 0;
+    const downloadTotal = plans.filter(row => row.next).length;
     for (const batch of this._batches(plans)) {
       try {
         await parallel(batch, async row => {
@@ -800,8 +827,22 @@ class SyncEngine {
             this._bind(s, physical, next);
             if (absent) this._setAbsent(s, absent.path, absent.parents);
             await this._completeOperation(s, next, absent, known);
-            if (next) result.downloaded++;
-            else {
+            if (next) {
+              result.downloaded++;
+              if (this.local.directorySnapshot) {
+                let dir = parentDirectory(physical);
+                if (!this.local.directorySnapshot.has(dir)) {
+                  const chain = [];
+                  while (dir && !this.local.directorySnapshot.has(dir)) { chain.push(dir); dir = parentDirectory(dir); }
+                  for (let i = chain.length - 1; i >= 0; i--) {
+                    const current = chain[i], parent = parentDirectory(current);
+                    this.local.directorySnapshot.set(current, directoryRecord());
+                    this.local.directorySnapshot.get(parent)?.folders.add(current);
+                  }
+                }
+                this.local.directorySnapshot.get(parentDirectory(physical))?.files.add(physical);
+              }
+            } else {
               result.deleted++; s.appliedDeletions.add(physical);
               this.local.directorySnapshot?.get(parentDirectory(physical))?.files.delete(physical);
             }
@@ -812,6 +853,10 @@ class SyncEngine {
           await this._finishPending(s);
           await this._checkpointProgress(s);
           row.data = null;
+          if (next) {
+            downloadDone++;
+            this.onProgress?.({ phase: 'download', done: downloadDone, total: downloadTotal });
+          }
         }
       } finally {
         for (const row of batch) row.data = null;
@@ -825,19 +870,20 @@ class SyncEngine {
     finally { this.remote.clearBlobPreflights?.(); }
   }
 
-  async _pruneDirectories(s, view, deferred, result) {
+  async _pruneDirectories(s, view, deferred, result, callbacks = {}) {
     if (!this.local.pruneEmptyDirectories) return;
-    const directories = new Set(), protectedDirectories = new Set();
+    const directories = new Set(), protectedDirectories = new Set(), appliedParents = new Set();
     const parents = (name, target) => {
       for (let slash = name.lastIndexOf('/'); slash > 0; slash = name.lastIndexOf('/', slash - 1)) {
         target.add(name.slice(0, slash));
       }
     };
+    for (const name of s.appliedDeletions) parents(name, appliedParents);
     // Desktop only prunes files actually removed by this round's successful
     // apply CAS. Local edits, old tombstones and crash recovery are not origins.
     // Keep the legacy mobile adapter's opt-in/test behavior unchanged.
     if (this.local.syncAppliedDirectoryCleanup) {
-      for (const name of s.appliedDeletions) parents(name, directories);
+      for (const dir of appliedParents) directories.add(dir);
     } else {
       for (const name of this.full ? s.absent.keys() : s.cleanupPaths) {
         const versions = view.versions.get(name);
@@ -851,9 +897,57 @@ class SyncEngine {
     for (const dir of this.retainedDirectories()) {
       protectedDirectories.add(dir); parents(dir, protectedDirectories);
       for (const candidate of directories) if (candidate.startsWith(dir + '/')) protectedDirectories.add(candidate);
+      for (const candidate of appliedParents) if (candidate.startsWith(dir + '/')) protectedDirectories.add(candidate);
     }
-    for (const dir of protectedDirectories) directories.delete(dir);
+    for (const dir of protectedDirectories) { directories.delete(dir); appliedParents.delete(dir); }
     if (directories.size) result.cleanedDirectories = await this.local.pruneEmptyDirectories(directories);
+    if (this.local.directoryCleanupBlocked && appliedParents.size &&
+        typeof callbacks.autoTrashDirectory === 'function' && typeof this.local.inspectDirectories === 'function') {
+      const eligibleFromRecords = records => {
+        const eligible = new Map();
+        if (!records) return eligible;
+        const ordered = [...records.keys()].filter(Boolean).sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b));
+        for (const dir of ordered) {
+          const record = records.get(dir);
+          if (!appliedParents.has(dir) || record.blocked || record.files.size > 0) continue;
+          let count = 0, blocked = false;
+          for (const child of record.folders) {
+            const e = eligible.get(child);
+            if (!e) { blocked = true; break; }
+            count += e.totalCount;
+          }
+          if (!blocked) eligible.set(dir, { path: dir, totalCount: 1 + count });
+        }
+        return eligible;
+      };
+      const roots = [...appliedParents].filter(d => !appliedParents.has(parentDirectory(d))).sort();
+      const topCandidates = [];
+      for (const root of roots) {
+        try {
+          const records = await this.local.inspectDirectories(root);
+          const eligible = eligibleFromRecords(records);
+          for (const entry of eligible.values()) {
+            if (!eligible.has(parentDirectory(entry.path))) topCandidates.push(entry);
+          }
+        } catch {}
+      }
+      topCandidates.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+      const cleaned = new Set();
+      for (const entry of topCandidates) {
+        try {
+          const ok = await callbacks.autoTrashDirectory(entry.path, async () => {
+            const fresh = await this.local.inspectDirectories(entry.path);
+            return eligibleFromRecords(fresh).has(entry.path) ? fresh : null;
+          });
+          if (ok === true) {
+            result.cleanedDirectories += entry.totalCount;
+            forgetDirectory(this.local.directorySnapshot, entry.path);
+            for (const d of appliedParents) if (underDirectory(d, entry.path)) cleaned.add(d);
+          }
+        } catch {}
+      }
+      if ([...appliedParents].every(d => cleaned.has(d))) this.local.directoryCleanupBlocked = false;
+    }
   }
 
   async _restoreStaged(s, tx) {
@@ -876,6 +970,7 @@ class SyncEngine {
     // A failed sync may leave a journal. Never authorize directory cleanup using
     // an older successful round until a new successful round restores context.
     this.directoryContext = null;
+    this.onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     const result = counts();
     const started = Date.now();
     this.stats = result.stats;
@@ -892,6 +987,7 @@ class SyncEngine {
       if (this.remote.request) this.remote.request.stats = result.stats;
     }
     await this.local.beginRound?.({ deep: options.deep === true });
+    this.onProgress?.({ phase: 'list' });
     let s;
     await this.local.recover?.(async tx => {
       // Ordinary local crash recovery still works offline. Only a genuinely
@@ -904,7 +1000,7 @@ class SyncEngine {
     // Finish an old embedded intent through its original durable snapshot path
     // before subsequent operations start using the independent pending file.
     if (s.legacyPending) { s.legacyPending = false; s.splitJournal = true; }
-    const before = snapshot(s.revs);
+    const before = s.revs.size === s.initialRevsCount ? s.initialSnapshot : snapshot(s.revs);
     if (selected !== undefined) {
       await this._resolve(s, selected, before, result);
     }
@@ -945,9 +1041,11 @@ class SyncEngine {
     result.deferred = result.deferredPaths.length;
     await this._save(s);
     await this.local.flush?.();
+    await this.remote.flushRevisionCache?.();
     // File transactions, receipts and deletion baselines must be durable before
     // cosmetic directory cleanup. A failed cleanup is safe to retry in full.
-    await this._pruneDirectories(s, after, deferred, result);
+    this.onProgress?.({ phase: 'cleanup' });
+    await this._pruneDirectories(s, after, deferred, result, { autoTrashDirectory: options.autoTrashDirectory });
     result.directoryCleanupBlocked = !!this.local.directoryCleanupBlocked;
     for (const [path, entry] of this.nextStaleCopies) {
       const versions = after.versions.get(path);
@@ -962,9 +1060,12 @@ class SyncEngine {
     this.directoryContext = { history: [...after.byPath.keys()],
       protectedPaths: [...after.files.keys(), ...s.files.keys(), ...deferred, ...this.staleCopies.keys(),
         ...(s.pending ? [s.pending.physical] : [])] };
-    if (this.full) this.emptyDirectories = this._residualDirectories(this.local.directorySnapshot);
+    if (this.full || (s.appliedDeletions.size > 0 && this.local.directorySnapshot)) {
+      this.emptyDirectories = this._residualDirectories(this.local.directorySnapshot);
+    }
     result.emptyDirectories = this.emptyDirectories;
     result.stats.durationMs = Date.now() - started;
+    this.onProgress = null;
     return result;
   }
 

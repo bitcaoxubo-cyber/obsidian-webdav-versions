@@ -12,7 +12,8 @@ const DAV = 'DAV:';
 const XML_LIMIT = 32 * 1024 * 1024;
 const REV_LIMIT = 1024 * 1024;
 const BLOB_LIMIT = 512 * 1024 * 1024;
-const PROPFIND = bytes('<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>');
+const PROPFIND = bytes('<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getetag/><getlastmodified/></prop></propfind>');
+const OPTIONAL_PROPS = new Set(['getcontentlength', 'getetag', 'getlastmodified']);
 const utf8 = data => new TextDecoder('utf-8', { fatal: true }).decode(data);
 const xmlError = () => new Error('WebDAV 返回了无效或不完整的目录清单；已停止同步。');
 const integrity = () => new Error('WebDAV 对象内容与版本标识不符；已停止同步。');
@@ -41,8 +42,10 @@ function one(node, local) {
   if (items.length !== 1) throw xmlError();
   return items[0];
 }
-function checkStatus(node) {
-  if (!/^HTTP\/\d+(?:\.\d+)?\s+200(?:\s|$)/i.test(node.text.trim()) || node.children.length) throw xmlError();
+function parseStatus(node) {
+  const match = /^HTTP\/\d+(?:\.\d+)?\s+(\d{3})(?:\s|$)/i.exec(node.text.trim());
+  if (!match || node.children.length) throw xmlError();
+  return Number(match[1]);
 }
 function entry(node, base, target) {
   const hrefNode = one(node, 'href');
@@ -58,15 +61,41 @@ function entry(node, base, target) {
   const stats = children(node, 'propstat');
   if (!stats.length || children(node, 'error').length) throw xmlError();
   const types = [];
+  let size = null, etag = null, lastModified = null;
   for (const stat of stats) {
-    checkStatus(one(stat, 'status'));
+    const code = parseStatus(one(stat, 'status'));
     if (children(stat, 'error').length) throw xmlError();
-    types.push(...children(one(stat, 'prop'), 'resourcetype'));
+    const prop = one(stat, 'prop');
+    if (code === 200) {
+      types.push(...children(prop, 'resourcetype'));
+      const lengths = children(prop, 'getcontentlength');
+      if (lengths.length > 1) throw xmlError();
+      if (lengths.length === 1 && !lengths[0].children.length) {
+        const raw = lengths[0].text.trim();
+        if (/^\d+$/.test(raw) && Number.isSafeInteger(Number(raw))) size = Number(raw);
+      }
+      const etags = children(prop, 'getetag');
+      if (etags.length === 1 && !etags[0].children.length) {
+        const raw = etags[0].text.trim();
+        if (raw) etag = raw;
+      }
+      const modified = children(prop, 'getlastmodified');
+      if (modified.length === 1 && !modified[0].children.length) {
+        const raw = modified[0].text.trim();
+        if (raw) lastModified = raw;
+      }
+    } else if (code === 404) {
+      if (!prop.children.length || prop.children.some(child => child.uri !== DAV || !OPTIONAL_PROPS.has(child.local))) {
+        throw xmlError();
+      }
+    } else {
+      throw xmlError();
+    }
   }
   if (types.length !== 1) throw xmlError();
   const collection = children(types[0], 'collection').length > 0;
   if (self && !collection) throw xmlError();
-  return { name: self ? '' : path.slice(base.length + 1), collection };
+  return { name: self ? '' : path.slice(base.length + 1), collection, size, etag, lastModified };
 }
 
 // Retain one parsed response at a time. No regex parsing, external entities,
@@ -77,6 +106,8 @@ function readListing(bytes, target, depth) {
     const stack = [];
     const base = decodedPath(target);
     const found = new Map();
+    const meta = new Map();
+    let selfMeta = null;
     let seenRoot = false;
     parser.onerror = () => { throw xmlError(); };
     parser.ondoctype = parser.onsgmldeclaration = () => { throw xmlError(); };
@@ -100,6 +131,9 @@ function readListing(bytes, target, depth) {
         const value = entry(node, base, target);
         if (found.has(value.name) || (depth === 0 && value.name !== '')) throw xmlError();
         found.set(value.name, value.collection);
+        const info = { collection: value.collection, size: value.size, etag: value.etag, lastModified: value.lastModified };
+        if (value.name === '') selfMeta = info;
+        else meta.set(value.name, info);
       } else if (!named(node, 'responsedescription') || node.text.trim()) {
         // Includes server-reported limits, errors, and partially namespaced
         // "response" records that would otherwise look like missing files.
@@ -109,6 +143,8 @@ function readListing(bytes, target, depth) {
     parser.write(utf8(bytes)).close();
     if (!seenRoot || stack.length || !found.has('')) throw xmlError();
     found.delete('');
+    found.meta = meta;
+    found.selfMeta = selfMeta;
     return found;
   } catch {
     throw xmlError();
@@ -149,6 +185,60 @@ class DavRemote {
     this.uncertainPuts = new Set();
     this.created = false;
     this.blobPreflights = new Map();
+    this.objectSizes = new Map();
+    this.revisionCacheStore = null;
+    this.cachedRevisions = new Map();
+    this.revisionCacheLoaded = false;
+    this.revisionCacheDirty = false;
+  }
+
+  attachRevisionCache(store) {
+    this.revisionCacheStore = store;
+  }
+
+  async _ensureRevisionCache() {
+    if (!this.revisionCacheStore || this.revisionCacheLoaded) return;
+    this.revisionCacheLoaded = true;
+    try {
+      const rows = await this.revisionCacheStore.loadRevisionCache();
+      if (!Array.isArray(rows)) return;
+      for (const rev of rows) {
+        try {
+          const valid = validateRevision(rev);
+          if (!this.cachedRevisions.has(valid.id)) this.cachedRevisions.set(valid.id, valid);
+        } catch {}
+      }
+    } catch {}
+  }
+
+  async _resolveMissingRevisions(ids, fetchFn) {
+    const missing = ids.filter(id => !this.revisions.has(id));
+    const toFetch = [];
+    for (const id of missing) {
+      const cached = this.cachedRevisions.get(id);
+      if (cached) this.revisions.set(id, cached);
+      else toFetch.push(id);
+    }
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, toFetch.length) }, async () => {
+      while (next < toFetch.length) {
+        const id = toFetch[next++];
+        const rev = await fetchFn(id);
+        this.revisions.set(id, rev);
+        if (this.revisionCacheStore) {
+          this.cachedRevisions.set(id, rev);
+          this.revisionCacheDirty = true;
+        }
+      }
+    }));
+  }
+
+  async flushRevisionCache() {
+    if (!this.revisionCacheStore || !this.revisionCacheDirty) return;
+    try {
+      await this.revisionCacheStore.saveRevisionCache([...this.cachedRevisions.values()]);
+      this.revisionCacheDirty = false;
+    } catch {}
   }
 
   async hashOf(value) {
@@ -218,11 +308,12 @@ class DavRemote {
     if (r.status !== 200) throw httpError('GET', r.status);
     return r.body;
   }
-  rememberObjects(urls) {
+  rememberObjects(urls, sizes = null) {
     this.objectInventory = new Set(urls);
     // Reuse covers preupload and serial publication in this listing epoch only.
     // Existing objects in a fresh listing must take the usual GET verification.
     this.confirmedPuts.clear();
+    this.objectSizes = sizes ? new Map(sizes) : new Map();
   }
   addressedObject(url) {
     const match = /\/([a-f0-9]{64})\.(blob|json)$/.exec(url.pathname);
@@ -257,6 +348,18 @@ class DavRemote {
   clearBlobPreflights() { this.blobPreflights.clear(); }
   async getBlobSize(id) {
     const url = this.objectURL(id, '.blob');
+    if (this.objectSizes.has(url.href)) {
+      const size = this.objectSizes.get(url.href);
+      const limit = Math.min(BLOB_LIMIT, this.request.blobLimit ?? BLOB_LIMIT);
+      if (size > limit) {
+        this.clearBlobPreflights();
+        throw new Error(this.request.requiresBlobHead ? '手机单个文件或响应超过 128 MiB；已暂停同步。' : '单个附件超过 WebDAV 的 512 MiB 限制。');
+      }
+      const reservations = this.blobPreflights.get(id) || [];
+      reservations.push({ url: url.href, status: 200, headers: { 'content-length': String(size) }, size });
+      this.blobPreflights.set(id, reservations);
+      return size;
+    }
     try {
       const head = await this.call('HEAD', url, {}, undefined, REV_LIMIT);
       const headers = Object.fromEntries(Object.entries(head.headers || {}).map(([k,v]) => [k.toLowerCase(),v]));
@@ -293,7 +396,7 @@ class DavRemote {
       if (await this.hashOf(bytes) !== id) throw integrity();
       this.verifiedBlobs.add(id);
       return bytes;
-    } catch (error) { this.clearBlobPreflights(); throw error; }
+    } catch (error) { this.objectSizes.delete(this.objectURL(id, '.blob').href); this.clearBlobPreflights(); throw error; }
   }
   async putBlob(id, data) {
     checkHash(id);
@@ -315,9 +418,14 @@ class DavRemote {
       checkedRevision(got, snapshot.id);
     });
     this.revisions.set(snapshot.id, snapshot);
+    if (this.revisionCacheStore && !this.cachedRevisions.has(snapshot.id)) {
+      this.cachedRevisions.set(snapshot.id, snapshot);
+      this.revisionCacheDirty = true;
+    }
   }
   async listRevisions() {
     this.clearBlobPreflights();
+    await this._ensureRevisionCache();
     const listing = await this.propfind(this.folder, 1, true);
     if (listing === null) {
       if (this.revisions.size || this.created) throw new Error('远端版本目录消失；已停止同步。');
@@ -333,20 +441,19 @@ class DavRemote {
       if (collection || !match) throw new Error('专用 WebDAV 版本目录内存在未知条目；已停止同步。');
       if (match[2] === 'json') ids.push(match[1]);
     }
-    this.rememberObjects([...listing.keys()].map(name => new URL(name, this.folder).href));
+    const sizes = new Map();
+    if (listing.meta) {
+      for (const [name, info] of listing.meta) {
+        if (!info.collection && Number.isSafeInteger(info.size) && info.size >= 0) {
+          sizes.set(new URL(name, this.folder).href, info.size);
+        }
+      }
+    }
+    this.rememberObjects([...listing.keys()].map(name => new URL(name, this.folder).href), sizes);
     for (const id of this.revisions.keys()) {
       if (!listing.has(id + '.json')) throw new Error('远端缺少以前确认的版本；已停止同步。');
     }
-    const missing = ids.filter(id => !this.revisions.has(id));
-    let next = 0;
-    // Verify only new revisions on subsequent polls, with bounded parallel GETs.
-    await Promise.all(Array.from({ length: Math.min(4, missing.length) }, async () => {
-      while (next < missing.length) {
-        const id = missing[next++];
-        const data = await this.read(this.objectURL(id, '.json'), REV_LIMIT);
-        this.revisions.set(id, checkedRevision(data, id));
-      }
-    }));
+    await this._resolveMissingRevisions(ids, async id => checkedRevision(await this.read(this.objectURL(id, '.json'), REV_LIMIT), id));
     const revisions = ids.map(id => this.revisions.get(id));
     for (const rev of revisions) {
       if (rev.blob !== null && !listing.has(rev.blob + '.blob')) throw new Error('远端版本引用的附件缺失；已停止同步。');
