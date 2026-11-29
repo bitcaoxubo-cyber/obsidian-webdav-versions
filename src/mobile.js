@@ -7,21 +7,54 @@ const { parallel } = require('./sharded');
 // Native requestUrl buffers responses; keep mobile files below a conservative cap.
 const MOBILE_LIMIT = 128 * 1024 * 1024;
 const DOWNLOAD_CHUNK = 4 * 1024 * 1024;
+const MOBILE_TIMEOUT_MS = 30_000;
+const MOBILE_BLOB_TIMEOUT_MS = 120_000;
 const mobileError = code => Object.assign(new Error(code), { code });
 
-function mobileRequest(requestUrl, active = () => true) {
-  const send = args => {
+const timerSet = typeof setTimeout === 'function' ? (fn, ms) => setTimeout(fn, ms)
+  : typeof window !== 'undefined' && typeof window?.setTimeout === 'function' ? (fn, ms) => window.setTimeout(fn, ms)
+  : null;
+const timerClear = typeof clearTimeout === 'function' ? id => clearTimeout(id)
+  : typeof window !== 'undefined' && typeof window?.clearTimeout === 'function' ? id => window.clearTimeout(id)
+  : () => {};
+
+function mobileRequest(requestUrl, active = () => true, { timeoutMs = MOBILE_TIMEOUT_MS, blobTimeoutMs = MOBILE_BLOB_TIMEOUT_MS } = {}) {
+  const send = (args, timeout = timeoutMs) => {
     if (request.stats) request.stats.httpRequests++;
-    return requestUrl(args);
+    const pending = Promise.resolve().then(() => requestUrl(args));
+    if (!timerSet || !Number.isFinite(timeout) || timeout <= 0) return pending;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = timerSet(() => {
+        if (settled) return;
+        settled = true;
+        reject(mobileError('MOBILE_TIMEOUT'));
+      }, timeout);
+      pending.then(
+        res => {
+          if (settled) return;
+          settled = true;
+          timerClear(timer);
+          resolve(res);
+        },
+        err => {
+          if (settled) return;
+          settled = true;
+          timerClear(timer);
+          reject(err);
+        }
+      );
+    });
   };
   const request = async ({ url, method, headers, body, limit, preflight }) => {
     if (!active()) throw mobileError('MOBILE_PAUSED');
     const nativeHeaders = { ...headers };
     delete nativeHeaders['Content-Length']; delete nativeHeaders['Accept-Encoding'];
     let expectedLength = null;
+    const isBlobTransfer = (method === 'GET' || method === 'PUT') && url.pathname.endsWith('.blob');
     // requestUrl has no streaming reader. Check size before allocating a blob.
     if (method === 'GET' && url.pathname.endsWith('.blob')) {
-      const head = preflight?.url === url.href ? preflight : await send({ url: url.href, method: 'HEAD', headers: nativeHeaders, throw: false });
+      const head = preflight?.url === url.href ? preflight : await send({ url: url.href, method: 'HEAD', headers: nativeHeaders, throw: false }, timeoutMs);
       const h = Object.fromEntries(Object.entries(head.headers || {}).map(([k,v]) => [k.toLowerCase(),v]));
       if (head.status !== 404) {
         if (head.status !== 200 || !/^\d+$/.test(h['content-length'] || '')) throw mobileError('MOBILE_HEAD_REQUIRED');
@@ -34,7 +67,7 @@ function mobileRequest(requestUrl, active = () => true) {
             if (!active()) throw mobileError('MOBILE_PAUSED');
             const end = Math.min(start + DOWNLOAD_CHUNK, size) - 1;
             const part = await send({ url: url.href, method: 'GET',
-              headers: { ...nativeHeaders, Range: `bytes=${start}-${end}` }, throw: false });
+              headers: { ...nativeHeaders, Range: `bytes=${start}-${end}` }, throw: false }, blobTimeoutMs);
             if (!active()) throw mobileError('MOBILE_PAUSED');
             const ph = Object.fromEntries(Object.entries(part.headers || {}).map(([k,v]) => [k.toLowerCase(),v]));
             if (!(part.arrayBuffer instanceof ArrayBuffer)) throw mobileError('MOBILE_RANGE_INVALID');
@@ -53,7 +86,7 @@ function mobileRequest(requestUrl, active = () => true) {
       if (!active()) throw mobileError('MOBILE_PAUSED');
     }
     const response = await send({ url: url.href, method, headers: nativeHeaders,
-      ...(body === undefined ? {} : { body: arrayBuffer(body) }), throw: false });
+      ...(body === undefined ? {} : { body: arrayBuffer(body) }), throw: false }, isBlobTransfer ? blobTimeoutMs : timeoutMs);
     if (!(response.arrayBuffer instanceof ArrayBuffer)) throw mobileError('MOBILE_TOO_LARGE');
     if (response.status === 200 && expectedLength !== null && response.arrayBuffer.byteLength !== expectedLength) throw mobileError('MOBILE_RANGE_INVALID');
     if (response.arrayBuffer.byteLength > Math.min(limit, MOBILE_LIMIT)) throw mobileError('MOBILE_TOO_LARGE');
@@ -127,6 +160,7 @@ class MobileState extends AdapterIO {
     this.directory = directory + '/mobile-state-' + digest(JSON.stringify([new URL(url).href.replace(/\/+$/, ''), user]));
     this.pendingFile = this.directory + '/pending.json';
     this.revisionCacheFile = this.directory + '/rev-cache.ndjson';
+    this.accelStateFile = this.directory + '/accel-state.json';
     this.latest = undefined;
     this.cachedSlots = new Map();
     this.receiptSequence = undefined;
@@ -209,6 +243,19 @@ class MobileState extends AdapterIO {
     await this.adapter.writeBinary(tmp, arrayBuffer(payload));
     if (await this.adapter.exists(this.revisionCacheFile)) await this.adapter.remove(this.revisionCacheFile);
     await this.adapter.rename(tmp, this.revisionCacheFile);
+  }
+  async loadAccelState() {
+    try {
+      const data = await this.read(this.accelStateFile);
+      return data === null ? null : JSON.parse(text(data));
+    } catch { return null; }
+  }
+  async saveAccelState(value) {
+    await this.mkdir(this.directory);
+    const tmp = this.directory + '/accel-state-writing-' + randomUUID();
+    await this.adapter.writeBinary(tmp, arrayBuffer(JSON.stringify(value)));
+    if (await this.adapter.exists(this.accelStateFile)) await this.adapter.remove(this.accelStateFile);
+    await this.adapter.rename(tmp, this.accelStateFile);
   }
   async loadPending() {
     const data = await this.read(this.pendingFile);
@@ -652,4 +699,4 @@ class MobileVault extends AdapterIO {
     return true;
   }
 }
-module.exports = { MOBILE_LIMIT, DOWNLOAD_CHUNK, mobileRequest, MobileVault, MobileState };
+module.exports = { MOBILE_LIMIT, DOWNLOAD_CHUNK, MOBILE_TIMEOUT_MS, MOBILE_BLOB_TIMEOUT_MS, mobileRequest, MobileVault, MobileState };

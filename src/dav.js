@@ -12,7 +12,9 @@ const DAV = 'DAV:';
 const XML_LIMIT = 32 * 1024 * 1024;
 const REV_LIMIT = 1024 * 1024;
 const BLOB_LIMIT = 512 * 1024 * 1024;
-const PROPFIND = bytes('<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getetag/><getlastmodified/></prop></propfind>');
+const PROPFIND_MINIMAL = bytes('<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>');
+const PROPFIND_OBJECTS = bytes('<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>');
+const PROPFIND_BUCKETS = bytes('<propfind xmlns="DAV:"><prop><resourcetype/><getlastmodified/></prop></propfind>');
 const OPTIONAL_PROPS = new Set(['getcontentlength', 'getetag', 'getlastmodified']);
 const utf8 = data => new TextDecoder('utf-8', { fatal: true }).decode(data);
 const xmlError = () => new Error('WebDAV 返回了无效或不完整的目录清单；已停止同步。');
@@ -190,6 +192,9 @@ class DavRemote {
     this.cachedRevisions = new Map();
     this.revisionCacheLoaded = false;
     this.revisionCacheDirty = false;
+    this.revisionCacheVersion = 0;
+    this._flushingRevisionCache = null;
+    this.accel = null;
   }
 
   attachRevisionCache(store) {
@@ -211,34 +216,78 @@ class DavRemote {
     } catch {}
   }
 
-  async _resolveMissingRevisions(ids, fetchFn) {
+  async _resolveMissingRevisions(ids, fetchFn, onProgress = null, layout = 'v1') {
     const missing = ids.filter(id => !this.revisions.has(id));
-    const toFetch = [];
+    let toFetch = [];
     for (const id of missing) {
       const cached = this.cachedRevisions.get(id);
       if (cached) this.revisions.set(id, cached);
       else toFetch.push(id);
     }
-    let next = 0;
-    await Promise.all(Array.from({ length: Math.min(4, toFetch.length) }, async () => {
-      while (next < toFetch.length) {
-        const id = toFetch[next++];
-        const rev = await fetchFn(id);
-        this.revisions.set(id, rev);
-        if (this.revisionCacheStore) {
-          this.cachedRevisions.set(id, rev);
-          this.revisionCacheDirty = true;
+    if (!toFetch.length) return;
+    if (toFetch.length >= 20 && this.accel) {
+      const snap = await this.accel.loadSnapshotRevisions(new Set(toFetch), layout, onProgress);
+      if (snap?.revisions?.length) {
+        for (const rev of snap.revisions) {
+          this.revisions.set(rev.id, rev);
+          if (this.revisionCacheStore) {
+            this.cachedRevisions.set(rev.id, rev);
+            this.revisionCacheDirty = true;
+            this.revisionCacheVersion++;
+          }
         }
+        toFetch = toFetch.filter(id => !this.revisions.has(id));
+        if (!toFetch.length) return;
       }
-    }));
+    }
+    onProgress?.({ phase: 'list-revisions', done: 0, total: toFetch.length });
+    let next = 0, done = 0, error = null, fetchedSinceFlush = 0, lastFlushAt = Date.now();
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, toFetch.length) }, async () => {
+        while (!error && next < toFetch.length) {
+          const id = toFetch[next++];
+          try {
+            const rev = await fetchFn(id);
+            this.revisions.set(id, rev);
+            if (this.revisionCacheStore) {
+              this.cachedRevisions.set(id, rev);
+              this.revisionCacheDirty = true;
+              this.revisionCacheVersion++;
+              fetchedSinceFlush++;
+            }
+            done++;
+            onProgress?.({ phase: 'list-revisions', done, total: toFetch.length });
+            if (this.revisionCacheStore && (fetchedSinceFlush >= 200 || (fetchedSinceFlush >= 20 && Date.now() - lastFlushAt >= 5000))) {
+              fetchedSinceFlush = 0;
+              lastFlushAt = Date.now();
+              await this.flushRevisionCache();
+            }
+          } catch (e) {
+            error ||= e;
+          }
+        }
+      }));
+      if (error) throw error;
+    } finally {
+      if (error && this.revisionCacheDirty) await this.flushRevisionCache();
+    }
   }
 
   async flushRevisionCache() {
     if (!this.revisionCacheStore || !this.revisionCacheDirty) return;
-    try {
-      await this.revisionCacheStore.saveRevisionCache([...this.cachedRevisions.values()]);
-      this.revisionCacheDirty = false;
-    } catch {}
+    if (this._flushingRevisionCache) return this._flushingRevisionCache;
+    this._flushingRevisionCache = (async () => {
+      try {
+        if (!this.revisionCacheDirty) return;
+        const version = this.revisionCacheVersion;
+        await this.revisionCacheStore.saveRevisionCache([...this.cachedRevisions.values()]);
+        if (this.revisionCacheVersion === version) this.revisionCacheDirty = false;
+      } catch {}
+      finally {
+        this._flushingRevisionCache = null;
+      }
+    })();
+    return this._flushingRevisionCache;
   }
 
   async hashOf(value) {
@@ -260,6 +309,7 @@ class DavRemote {
       // TLS and transport exceptions may contain user information or signed URLs.
       const mobileMessages = {
         MOBILE_PAUSED: '应用已暂停；返回 Obsidian 前台后重试。',
+        MOBILE_TIMEOUT: 'WebDAV 请求超时；请检查网络或飞牛连接后重试。',
         MOBILE_TOO_LARGE: '手机单个文件或响应超过 128 MiB；已暂停同步，未将文件当作删除。',
         MOBILE_RANGE_INVALID: '附件分段下载响应不完整或范围不符；请重试。',
         MOBILE_HEAD_REQUIRED: '手机同步需要服务器支持 HEAD 并返回 Content-Length；请检查 WebDAV 直连地址。'
@@ -272,8 +322,8 @@ class DavRemote {
     }
     return result;
   }
-  async propfind(url, depth, missingOK = false) {
-    const r = await this.call('PROPFIND', url, { Depth: String(depth), 'Content-Type': 'application/xml; charset=utf-8' }, PROPFIND, XML_LIMIT);
+  async propfind(url, depth, missingOK = false, body = PROPFIND_MINIMAL) {
+    const r = await this.call('PROPFIND', url, { Depth: String(depth), 'Content-Type': 'application/xml; charset=utf-8' }, body, XML_LIMIT);
     if (missingOK && r.status === 404) return null;
     if (r.status !== 207) throw httpError('PROPFIND', r.status);
     if (r.headers?.link && /rel\s*=\s*["']?next/i.test(String(r.headers.link))) throw xmlError();
@@ -421,12 +471,13 @@ class DavRemote {
     if (this.revisionCacheStore && !this.cachedRevisions.has(snapshot.id)) {
       this.cachedRevisions.set(snapshot.id, snapshot);
       this.revisionCacheDirty = true;
+      this.revisionCacheVersion++;
     }
   }
-  async listRevisions() {
+  async listRevisions({ onProgress = null } = {}) {
     this.clearBlobPreflights();
     await this._ensureRevisionCache();
-    const listing = await this.propfind(this.folder, 1, true);
+    const listing = await this.propfind(this.folder, 1, true, PROPFIND_OBJECTS);
     if (listing === null) {
       if (this.revisions.size || this.created) throw new Error('远端版本目录消失；已停止同步。');
       await this.probe(); // do not mistake an incorrect URL/inaccessible parent for an empty store
@@ -453,7 +504,7 @@ class DavRemote {
     for (const id of this.revisions.keys()) {
       if (!listing.has(id + '.json')) throw new Error('远端缺少以前确认的版本；已停止同步。');
     }
-    await this._resolveMissingRevisions(ids, async id => checkedRevision(await this.read(this.objectURL(id, '.json'), REV_LIMIT), id));
+    await this._resolveMissingRevisions(ids, async id => checkedRevision(await this.read(this.objectURL(id, '.json'), REV_LIMIT), id), onProgress, 'v1');
     const revisions = ids.map(id => this.revisions.get(id));
     for (const rev of revisions) {
       if (rev.blob !== null && !listing.has(rev.blob + '.blob')) throw new Error('远端版本引用的附件缺失；已停止同步。');
@@ -462,4 +513,4 @@ class DavRemote {
   }
 }
 
-module.exports = { DavRemote, NAMESPACE, checkedRevision };
+module.exports = { DavRemote, NAMESPACE, checkedRevision, PROPFIND_MINIMAL, PROPFIND_OBJECTS, PROPFIND_BUCKETS };

@@ -78,6 +78,7 @@ class DiskState {
     this.key = key;
     this.file = path.join(directory, 'state-' + key + '.json');
     this.revisionCacheFile = path.join(directory, 'rev-cache-' + key + '.ndjson');
+    this.accelStateFile = path.join(directory, 'accel-state-' + key + '.json');
     this.pendingFile = path.join(directory, 'pending-' + key + '.json');
     this.receiptDirectory = path.join(directory, 'completed-' + key);
     this.receiptSequence = undefined;
@@ -104,6 +105,15 @@ class DiskState {
   async saveRevisionCache(revisions) {
     const content = revisions.map(rev => JSON.stringify(rev)).join('\n') + (revisions.length ? '\n' : '');
     atomicWrite(this.revisionCacheFile, content);
+  }
+  async loadAccelState() {
+    try {
+      const data = readBytes(this.accelStateFile);
+      return data === null ? null : JSON.parse(data.toString('utf8'));
+    } catch { return null; }
+  }
+  async saveAccelState(value) {
+    atomicWrite(this.accelStateFile, JSON.stringify(value));
   }
   async loadPending() {
     const data = readBytes(this.pendingFile);

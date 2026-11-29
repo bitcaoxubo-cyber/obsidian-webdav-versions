@@ -87,6 +87,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     this.ready = false;
     this.drainingUntil = 0;
     this.pausedMidSync = false;
+    this.lastFullRemoteAt = null;
     this.confirmationModal = null;
     this.lastPromptKeys = new Set();
     this.scheduler = new SyncScheduler({ mobile: Platform.isMobile,
@@ -155,7 +156,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     if (s.device.length > 64 || /[\u0000-\u001f]/.test(s.device)) throw new Error('请使用简短的设备名称。');
     const password = this.app.secretStorage.getSecret(s.secret);
     if (!password) throw new Error('本机尚未配置所选 WebDAV 密码。');
-    return new DavRemote({ url: s.url, username: s.username, password, ...(Platform.isMobile ? { request: mobileRequest(requestUrl, () => this.engineActive()) } : {}) });
+    return new DavRemote({ url: s.url, username: s.username, password, accel: true, ...(Platform.isMobile ? { request: mobileRequest(requestUrl, () => this.engineActive()) } : {}) });
   }
   async configure(draft) {
     if (this.busy || this.configuring) throw new Error('请等当前操作完成再保存设置。');
@@ -174,6 +175,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
       this.confirmationModal?.close();
       this.lastPromptKeys = new Set();
       this.lastError = '';
+      this.lastFullRemoteAt = null;
       this.showStatus('就绪');
       this.scheduler.reset();
       this.schedule();
@@ -361,7 +363,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     }
     if (this.result?.stats) {
       const s = this.result.stats;
-      modal.contentEl.createEl('p', { text: `${s.full ? '全量' : '增量'}同步：耗时 ${s.durationMs} 毫秒，读取库内文件 ${s.vaultReads} 次，内容及状态哈希 ${s.hashBytes} 字节，HTTP 请求 ${s.httpRequests} 次。` });
+      modal.contentEl.createEl('p', { text: `${s.fastRemote ? '快速增量' : (s.full ? '全量' : '增量')}同步：耗时 ${s.durationMs} 毫秒，读取库内文件 ${s.vaultReads} 次，内容及状态哈希 ${s.hashBytes} 字节，HTTP 请求 ${s.httpRequests} 次。` });
     }
     modal.contentEl.createEl('p', { text: `当前轮询间隔：${this.scheduler.pollIntervalMs / 1000} 秒。` });
     new Setting(modal.contentEl).addButton(b => b.setButtonText('立即同步').onClick(async () => { modal.close(); await this.run('sync', true); this.openStatus(); }));
@@ -384,16 +386,29 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
     const liveMobileNotice = Platform.isMobile && typeof Notice.prototype?.setMessage === 'function' && typeof Notice.prototype?.hide === 'function';
     let progressNotice = null;
     let wakeLock = null;
+    let lastNoticePhase = '';
+    let lastNoticeAt = 0;
     const updateProgress = info => {
       if (this.stopped || !info) return;
       let textLabel = '同步中';
       if (info.phase === 'list') textLabel = '正在检查远端清单…';
+      else if (info.phase === 'list-accel') textLabel = '正在检查快速增量通道…';
+      else if (info.phase === 'list-snapshot') textLabel = '正在下载历史版本快照…';
+      else if (info.phase === 'list-buckets' && info.total > 0) textLabel = `正在检查远端目录 ${info.done}/${info.total}…`;
+      else if (info.phase === 'list-revisions' && info.total > 0) textLabel = `正在同步历史版本 ${info.done}/${info.total}…`;
       else if (info.phase === 'scan') textLabel = '正在扫描本地笔记…';
       else if (info.phase === 'upload' && info.total > 0) textLabel = `正在上传 ${info.done}/${info.total}…`;
       else if (info.phase === 'download' && info.total > 0) textLabel = `正在下载 ${info.done}/${info.total}…`;
       else if (info.phase === 'cleanup') textLabel = '正在清理空文件夹…';
+      const now = Date.now();
+      const finished = info.total > 0 && info.done >= info.total;
+      if (info.phase === lastNoticePhase && !finished && now - lastNoticeAt < 120) return;
+      lastNoticePhase = info.phase;
+      lastNoticeAt = now;
       if (this.isActive()) this.showStatus(textLabel);
-      if (liveMobileNotice && (notify || (info.total > 0 && (info.phase === 'upload' || info.phase === 'download')))) {
+      const showAutoNotice = (info.total > 0 && (info.phase === 'upload' || info.phase === 'download')) ||
+        (info.phase === 'list-revisions' && info.total >= 20);
+      if (liveMobileNotice && (notify || showAutoNotice)) {
         if (!progressNotice) progressNotice = new Notice('WebDAV：' + textLabel, 0);
         else progressNotice.setMessage('WebDAV：' + textLabel);
       }
@@ -409,6 +424,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
       if (mode === 'resolve' && !this.editorMatches(file, await engine.local.read(file))) {
         throw new Error('这篇笔记还有正在保存的修改，请稍后再采用此版本。');
       }
+      const allowFastRemote = mode === 'sync' && !ticket.deep && this.lastFullRemoteAt !== null && Date.now() - this.lastFullRemoteAt < 600_000;
       const r = mode === 'decide' ? await engine.confirm(file, {
         canTrash: (physical, hash) => this.canTrash(physical, hash),
         trash: (physical, hash) => this.trashConfirmed(physical, hash),
@@ -416,6 +432,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
         full: ticket.full,
         dirty: ticket.dirty,
         deep: ticket.deep,
+        allowFastRemote,
         autoTrashDirectory: Platform.isMobile && this.settings.autoCleanEmptyDirectories
           ? (dir, inspect) => this.autoTrashEmptyDirectory(dir, inspect)
           : undefined,
@@ -423,6 +440,7 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
       });
       this.scheduler.complete(ticket, r);
       this.pausedMidSync = false;
+      if (!r.stats?.fastRemote && (mode === 'sync' || mode === 'deep')) this.lastFullRemoteAt = Date.now();
       if (r.stats) r.stats.pollIntervalMs = this.scheduler.pollIntervalMs;
       this.result = r;
       this.lastError = '';
@@ -448,6 +466,9 @@ module.exports = class WebDAVVersionsPlugin extends Plugin {
         this.pausedMidSync = true;
         if (!this.stopped) this.showStatus('待回到前台继续');
         return;
+      }
+      if (mode === 'sync' && !ticket.deep && this.lastFullRemoteAt !== null && Date.now() - this.lastFullRemoteAt < 600_000) {
+        this.lastFullRemoteAt = null;
       }
       this.scheduler.fail(ticket);
       if (this.stopped) return;

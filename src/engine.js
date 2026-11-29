@@ -13,7 +13,7 @@ const counts = () => ({ uploaded: 0, downloaded: 0, deleted: 0, cleanedDirectori
   conflictPaths: [], deferredPaths: [], stalePaths: [], staleCopies: [],
   confirmations: { staleCopies: [], deletionConflicts: [], staleConflicts: [] },
   appliedDecisions: 0, skippedDecisions: [], trashedFiles: 0, directoryCleanupBlocked: false,
-  stats: { durationMs: 0, vaultReads: 0, hashBytes: 0, httpRequests: 0, full: 1 } });
+  stats: { durationMs: 0, vaultReads: 0, hashBytes: 0, httpRequests: 0, full: 1, fastRemote: 0 } });
 
 class ConfirmationChanged extends Error {}
 
@@ -74,6 +74,11 @@ class SyncEngine {
         typeof this.state.loadRevisionCache === 'function' &&
         typeof this.state.saveRevisionCache === 'function') {
       this.remote.attachRevisionCache(this.state);
+    }
+    if (typeof this.remote.attachAccelState === 'function' &&
+        typeof this.state.loadAccelState === 'function' &&
+        typeof this.state.saveAccelState === 'function') {
+      this.remote.attachAccelState(this.state);
     }
   }
 
@@ -267,9 +272,10 @@ class SyncEngine {
       revs: new Map(), splitJournal: splitSupported && !embedded, legacyPending: splitSupported && !!embedded,
       changed: disk === null, sinceCheckpoint: 0, checkpointAt: Date.now(),
       receiptSupported, receiptSequence, completedOperations: new Set(), receiptsNeedCleanup: false,
-      cleanupPaths: new Set(), appliedDeletions: new Set() };
+      cleanupPaths: new Set(), appliedDeletions: new Set(),
+      publishedRevisions: [], publishedBlobSizes: new Map() };
     s.savedSnapshot = disk === null ? null : JSON.stringify(this._snapshot(s));
-    for (const r of await this.remote.listRevisions({ full: this.full })) {
+    for (const r of await this.remote.listRevisions({ full: this.full, onProgress: this.onProgress, allowFastRemote: this.allowFastRemote })) {
       validateRevision(r);
       s.revs.set(r.id, r);
     }
@@ -380,6 +386,8 @@ class SyncEngine {
     }
     // A retry always publishes the exact same document and identifier.
     await this.remote.putRevision(rev);
+    s.publishedRevisions.push(rev);
+    if (rev.blob !== null && data) s.publishedBlobSizes.set(rev.blob, data.byteLength);
     if (!s.revs.has(rev.id) && s.revsByPath) {
       let list = s.revsByPath.get(rev.path);
       if (!list) { list = []; s.revsByPath.set(rev.path, list); }
@@ -976,6 +984,7 @@ class SyncEngine {
     this.stats = result.stats;
     this.observed = new Map();
     this.full = selected !== undefined || options.full !== false || options.deep === true;
+    this.allowFastRemote = options.allowFastRemote === true && selected === undefined && !options.decisions && options.deep !== true;
     this.dirty = new Set(options.dirty || []);
     this.keep = new Set(options.keep || []);
     this.nextStaleCopies = this.full ? new Map() : new Map(this.staleCopies);
@@ -1042,6 +1051,13 @@ class SyncEngine {
     await this._save(s);
     await this.local.flush?.();
     await this.remote.flushRevisionCache?.();
+    if (s.publishedRevisions.length) {
+      await this.remote.publishFeed?.(s.publishedRevisions, s.publishedBlobSizes);
+    }
+    if (!result.stats.fastRemote) {
+      await this.remote.maybePublishSnapshot?.([...s.revs.values()]);
+    }
+    await this.remote.flushAccelState?.();
     // File transactions, receipts and deletion baselines must be durable before
     // cosmetic directory cleanup. A failed cleanup is safe to retry in full.
     this.onProgress?.({ phase: 'cleanup' });

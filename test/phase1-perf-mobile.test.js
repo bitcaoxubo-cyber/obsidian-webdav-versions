@@ -29,15 +29,21 @@ function mockDav({ layout = 'v1', includeLength = true, includeBucketMeta = true
   const bucketVersions = new Map();
   let seq = 1;
   const bucketOf = p => p.startsWith(v2) ? p.slice(v2.length).split('/')[0] : null;
-  const response = p => {
+  const response = (p, bodyText = '') => {
     const isDir = dirs.has(p);
+    const wantsEtag = bodyText.includes('getetag');
     let props = `<d:resourcetype>${isDir ? '<d:collection/>' : ''}</d:resourcetype>`;
     let notFound = '';
     if (isDir) {
       if (includeBucketMeta) {
         const b = bucketOf(p);
-        const tag = b && /^[0-9a-f]$/.test(b) ? (staticBucketMeta ? 'static-etag' : `"v-${bucketVersions.get(b) || 0}"`) : '"dir"';
-        props += `<d:getetag>${tag}</d:getetag><d:getlastmodified>Thu, 01 Jan 2026 00:00:00 GMT</d:getlastmodified>`;
+        const ver = b && /^[0-9a-f]$/.test(b) && !staticBucketMeta ? (bucketVersions.get(b) || 0) : 0;
+        const mtime = new Date(Date.UTC(2026, 0, 1, 0, 0, ver * 10)).toUTCString();
+        if (wantsEtag) {
+          const tag = b && /^[0-9a-f]$/.test(b) ? (staticBucketMeta ? 'static-etag' : `"v-${ver}"`) : '"dir"';
+          props += `<d:getetag>${tag}</d:getetag>`;
+        }
+        props += `<d:getlastmodified>${mtime}</d:getlastmodified>`;
       }
       if (includeLength) notFound = '<d:propstat><d:prop><d:getcontentlength/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>';
     } else if (includeLength) {
@@ -47,13 +53,14 @@ function mockDav({ layout = 'v1', includeLength = true, includeBucketMeta = true
   };
   const request = async ({ url, method, headers, body }) => {
     const p = new URL(url).pathname;
-    calls.push({ method, path: p });
+    const bodyText = body ? text(body) : '';
+    calls.push({ method, path: p, body: bodyText });
     const send = (status, data = '', extra = {}) => ({ status, headers: extra, body: bytes(data), arrayBuffer: arrayBuffer(data) });
     if (method === 'PROPFIND') {
       if (!dirs.has(p)) return send(404);
       const imm = s => s.startsWith(p) && s !== p && !s.slice(p.length).replace(/\/$/, '').includes('/');
       const entries = headers.Depth === '0' ? [] : [...files.keys(), ...dirs].filter(imm);
-      return send(207, '<d:multistatus xmlns:d="DAV:">' + response(p) + entries.map(response).join('') + '</d:multistatus>');
+      return send(207, '<d:multistatus xmlns:d="DAV:">' + response(p, bodyText) + entries.map(n => response(n, bodyText)).join('') + '</d:multistatus>');
     }
     if (method === 'MKCOL') { if (dirs.has(p)) return send(405); dirs.add(p); return send(201); }
     if (method === 'HEAD') return files.has(p) ? send(200, '', { 'Content-Length': String(files.get(p).length) }) : send(404);
@@ -349,7 +356,8 @@ test('Phase1: mobile plugin drains mid-sync background gracefully, auto-cleans e
   // Mac deletes file and syncs; phone runs INCREMENTAL sync -> auto-trashes docs & docs/sub without scheduling extra full round!
   await macAdapter.remove('docs/sub/note.md');
   await macEngine.sync({ full: true });
-  const beforeTimers = timers.length;
+  const beforeTimers = timers.filter(t => t.ms !== 30_000).length;
+  const beforeFullRequested = p.scheduler.fullRequested;
   const incResult = await p.getEngine().sync({
     full: false, dirty: [],
     autoTrashDirectory: (dir, inspect) => p.autoTrashEmptyDirectory(dir, inspect),
@@ -361,7 +369,8 @@ test('Phase1: mobile plugin drains mid-sync background gracefully, auto-cleans e
   assert.equal(phoneAdapter.folders.has('.trash/docs'), true);
   assert.equal(phoneAdapter.folders.has('.trash/docs/sub'), true);
   assert.equal(trashed.has('docs'), true);
-  assert.equal(timers.length, beforeTimers, 'suppressed directory trash events must not trigger extra sync');
+  assert.equal(p.scheduler.fullRequested, beforeFullRequested, 'suppressed directory trash events must not request extra full sync');
+  assert.equal(timers.filter(t => t.ms !== 30_000).length, beforeTimers, 'suppressed directory trash events must not trigger extra sync');
 
   // When trashOption is 'none', incremental deletion keeps empty folder safely and populates result.emptyDirectories immediately!
   macAdapter.folders.add('keep-me'); macAdapter.put('keep-me/a.md', 'a');
@@ -421,5 +430,133 @@ test('Phase1: MobileVault recordHash never caches stale hash on same-length conc
   adapter.mtimes.set('race.md', Date.now() - 10_000);
   assert.equal((await engine.sync({ full: true })).uploaded, 1);
   assert.equal(dav.files.has(dav.v2 + digest('bbbb')[0] + '/' + digest('bbbb') + '.blob'), true);
+});
+
+test('Phase1-beta2: mobileRequest times out stalled requests cleanly without unhandled rejections', async () => {
+  let lateResolve, lateReject;
+  const hungReq = mobileRequest(({ method }) => {
+    if (method === 'PROPFIND') {
+      return new Promise(resolve => { lateResolve = resolve; });
+    }
+    return new Promise((_, reject) => { lateReject = reject; });
+  }, () => true, { timeoutMs: 25, blobTimeoutMs: 40 });
+
+  const remote = new DavRemote({ url: 'https://example.test/vault/', username: 'u', password: 'p', request: hungReq });
+  await assert.rejects(remote.probe(), /WebDAV 请求超时/);
+  lateResolve({ status: 207, headers: {}, arrayBuffer: new ArrayBuffer(0) });
+
+  await assert.rejects(hungReq({ url: new URL('https://example.test/vault/test.json'), method: 'GET', headers: {}, limit: 1024 }), /MOBILE_TIMEOUT/);
+  lateReject(new Error('late network error'));
+
+  // Fast normal response succeeds cleanly with timeout configured.
+  const okReq = mobileRequest(async () => ({ status: 200, headers: {}, arrayBuffer: arrayBuffer('ok') }), () => true, { timeoutMs: 200 });
+  const res = await okReq({ url: new URL('https://example.test/vault/ok.json'), method: 'GET', headers: {}, limit: 1024 });
+  assert.equal(text(res.body), 'ok');
+});
+
+test('Phase1-beta2: _resolveMissingRevisions reports progress, stops workers on error, and preserves partial cache', async () => {
+  const dav = mockDav({ layout: 'v2' });
+  const seedAdapter = new Adapter();
+  const seedLocal = new MobileVault(seedAdapter);
+  const seedState = new MobileState(seedAdapter, seedLocal.privateDir, dav.options.url, 'u');
+  const seedRemote = new AdaptiveDavRemote({ ...dav.options, request: mobileRequest(dav.options.request) });
+  const seedEngine = new SyncEngine({ remote: seedRemote, local: seedLocal, state: seedState, device: 'Mac' });
+  for (let i = 0; i < 8; i++) seedAdapter.put(`n-${i}.md`, `body-${i}`);
+  assert.equal((await seedEngine.sync({ full: true })).uploaded, 8);
+
+  // Cold mobile client encounters a failure after fetching 3 revisions; other workers stop and partial cache is saved.
+  const phoneAdapter = new Adapter();
+  const revJsonIds = [...dav.files.keys()].filter(k => k.startsWith(dav.v2) && k.endsWith('.json') && !k.endsWith('format.json'));
+  assert.equal(revJsonIds.length, 8);
+  let revGets = 0;
+  const flakyRequest = async args => {
+    const p = new URL(args.url).pathname;
+    if (args.method === 'GET' && p.endsWith('.json') && !p.endsWith('format.json') && !p.endsWith('rollback.json')) {
+      revGets++;
+      if (revGets === 4) return { status: 500, headers: {}, body: bytes(''), arrayBuffer: arrayBuffer('') };
+    }
+    return dav.options.request(args);
+  };
+  const progressEvents = [];
+  const phone1Local = new MobileVault(phoneAdapter);
+  const phone1State = new MobileState(phoneAdapter, phone1Local.privateDir, dav.options.url, 'u');
+  const phone1Remote = new AdaptiveDavRemote({ ...dav.options, request: mobileRequest(flakyRequest) });
+  const phone1Engine = new SyncEngine({ remote: phone1Remote, local: phone1Local, state: phone1State, device: 'iPhone' });
+  await assert.rejects(phone1Engine.sync({ full: true, onProgress: info => progressEvents.push(info) }), /HTTP 500/);
+  assert.ok(progressEvents.some(e => e.phase === 'list-revisions' && e.total === 8 && e.done === 0));
+  assert.ok(progressEvents.some(e => e.phase === 'list-revisions' && e.total === 8 && e.done >= 1));
+  assert.ok(revGets < 8, `expected workers to short-circuit after failure, got ${revGets} GETs`);
+  assert.ok(phoneAdapter.files.has(phone1State.revisionCacheFile), 'partial rev-cache.ndjson should be saved on failure');
+
+  // Next cold restart only fetches the remaining uncached revisions!
+  dav.calls.length = 0;
+  const phone2Local = new MobileVault(phoneAdapter);
+  const phone2State = new MobileState(phoneAdapter, phone2Local.privateDir, dav.options.url, 'u');
+  const phone2Remote = new AdaptiveDavRemote({ ...dav.options, request: mobileRequest(dav.options.request) });
+  const phone2Engine = new SyncEngine({ remote: phone2Remote, local: phone2Local, state: phone2State, device: 'iPhone' });
+  const res2 = await phone2Engine.sync({ full: true });
+  assert.equal(res2.downloaded, 8);
+  const retryRevGets = dav.calls.filter(c => c.method === 'GET' && c.path.endsWith('.json') && !c.path.endsWith('format.json') && !c.path.endsWith('rollback.json')).length;
+  assert.ok(retryRevGets >= 1 && retryRevGets <= 5, `expected only remaining revisions fetched on retry, got ${retryRevGets}`);
+});
+
+test('Phase1-beta2: ShardedStore emits list-buckets/list-revisions and mobile Notice displays sub-phase progress', async () => {
+  const dav = mockDav({ layout: 'v2' });
+  const seedAdapter = new Adapter();
+  const seedLocal = new MobileVault(seedAdapter);
+  const seedState = new MobileState(seedAdapter, seedLocal.privateDir, dav.options.url, 'u');
+  const seedRemote = new AdaptiveDavRemote({ ...dav.options, request: mobileRequest(dav.options.request) });
+  const seedEngine = new SyncEngine({ remote: seedRemote, local: seedLocal, state: seedState, device: 'Mac' });
+  for (let i = 0; i < 6; i++) seedAdapter.put(`doc-${i}.md`, `content-${i}`);
+  await seedEngine.sync({ full: true });
+
+  const noticeMessages = [];
+  const element = () => ({ setText() {}, setAttribute() {}, addEventListener() {} });
+  class Plugin {
+    async loadData() { return { url: dav.options.url, username: 'u', secret: 'sec', device: 'iPhone', auto: false }; }
+    async saveData() {}
+    addStatusBarItem() { return element(); } addRibbonIcon() {}
+    addSettingTab() {} addCommand() {}
+    registerEvent() {} registerDomEvent() {}
+  }
+  const host = {
+    Plugin,
+    PluginSettingTab: class {},
+    Modal: class { constructor() { this.titleEl = element(); this.contentEl = { createEl() { return element(); }, empty() {} }; } open() {} close() {} },
+    Setting: class { addButton() { return this; } },
+    SecretComponent: class {},
+    Notice: class {
+      constructor(m) { noticeMessages.push(m); }
+      setMessage(m) { noticeMessages.push(m); }
+      hide() {}
+    },
+    Platform: { isMobile: true, isIosApp: true },
+    requestUrl: args => dav.options.request({ ...args, url: new URL(args.url) }),
+  };
+  const context = vm.createContext({
+    module: { exports: {} },
+    require: name => { if (name === 'obsidian') return host; throw new Error('Forbidden on mobile: ' + name); },
+    crypto: webcrypto, TextEncoder, TextDecoder, Uint8Array, Uint32Array, ArrayBuffer, DataView, URL, structuredClone, btoa, atob,
+    document: { visibilityState: 'visible' },
+    window: { setTimeout: () => 1, clearTimeout() {} },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8'), context);
+
+  const phoneAdapter = new Adapter();
+  const p = new context.module.exports(); p.manifest = manifest;
+  p.app = {
+    secretStorage: { getSecret: () => 'pass' },
+    vault: { adapter: phoneAdapter, configDir: '.obsidian', on: () => ({}), getConfig: () => 'local', getAbstractFileByPath: () => null },
+    fileManager: { trashFile: async () => {} },
+    workspace: { onLayoutReady: fn => fn(), getLeavesOfType: () => [] },
+    plugins: { enabledPlugins: new Set() },
+  };
+  await p.onload();
+  p.ready = true;
+  await p.run('sync', true);
+
+  assert.ok(noticeMessages.some(m => /^WebDAV：正在检查远端目录 \d+\/16…$/.test(m)), 'expected list-buckets progress in Notice: ' + JSON.stringify(noticeMessages));
+  assert.ok(noticeMessages.some(m => /^WebDAV：正在同步历史版本 \d+\/6…$/.test(m)), 'expected list-revisions progress in Notice: ' + JSON.stringify(noticeMessages));
+  p.onunload();
 });
 
